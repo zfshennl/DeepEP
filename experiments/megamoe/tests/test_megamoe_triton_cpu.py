@@ -180,19 +180,24 @@ def test_capacity_reports_and_target_shape_limits():
     assert r32s1["fits"] and r32s1["shared_weight_bytes"] > 0
     assert r32s1["local_total_bytes"] > r32["local_total_bytes"]
 
-    # P32 B16384 v4_pro overflows local budget (gmm2_out alone is 42 GiB);
-    # v4_1 B16384 fits symmetric heap but the full local workspace exceeds it.
+    # P32 B16384 v4_pro overflows local budget (42 GiB routed output alone);
+    # DSV4.1 reuses gate_up and gmm2_out rows so B=8192/12288/16384 all fit.
     big_v4 = TritonPlanConfig(P=32, L=12, H=7168, I=3072, K=6, E=384, S=0, B_cap=16384)
     big_report = big_v4.capacity_report()
     assert big_report["symmetric_ok"] and not big_report["local_ok"]
     assert big_report["gmm2_out_bytes"] > 40 * gib
     with pytest.raises(ValueError, match="local workspace"):
         big_v4.validate_capacity()
-    big_v41 = TritonPlanConfig(P=32, L=12, H=5120, I=2304, K=6, E=384, S=1, B_cap=16384)
-    big41 = big_v41.capacity_report()
-    assert big41["symmetric_ok"] and not big41["local_ok"]
-    with pytest.raises(ValueError, match="local workspace"):
-        big_v41.validate_capacity()
+    for batch_cap in (8192, 12288, 16384):
+        big_v41 = TritonPlanConfig(
+            P=32, L=12, H=5120, I=2304, K=6, E=384, S=1, B_cap=batch_cap
+        )
+        big41 = big_v41.validate_capacity()
+        assert big41["symmetric_ok"] and big41["local_ok"] and big41["fits"]
+        assert big41["routed_out_bytes"] == max(
+            big41["gate_up_bytes"], big41["gmm2_out_bytes"]
+        )
+        assert big41["local_total_bytes"] < 40 * gib
 
     # Oversized symmetric heap is rejected independently of local workspace.
     huge = TritonPlanConfig(P=128, L=12, H=7168, I=3072, K=6, E=1536, S=0, B_cap=8192)
@@ -202,6 +207,7 @@ def test_capacity_reports_and_target_shape_limits():
         huge.validate_capacity()
 
     # Alternative budgets are honoured for diagnostics.
+    big_v41 = TritonPlanConfig(P=32, L=12, H=5120, I=2304, K=6, E=384, S=1, B_cap=16384)
     relaxed = big_v41.capacity_report(local_budget_bytes=128 * gib)
     assert relaxed["local_ok"] and relaxed["fits"]
 

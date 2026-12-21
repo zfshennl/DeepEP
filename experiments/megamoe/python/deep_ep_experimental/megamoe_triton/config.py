@@ -22,6 +22,9 @@ LOCAL_HBM_BUDGET_BYTES = 40 * 1024 * 1024 * 1024
 # Symmetric shared-ready flag slots are sized for the maximum supported S so a
 # buffer built with an S=0 geometry can be reused by plans with shared experts.
 MAX_SHARED_EXPERTS = 8
+# Extra local pipe-flag slots beyond the per-mblock counters:
+# metadata-ready and local dispatch-ready.
+PIPE_EXTRA_SLOTS = 2
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -195,21 +198,28 @@ class TritonPlanConfig:
             "returned_bytes": returned_rows * h * 2,
             "flags_bytes": 3 * p * 16 * 4,  # NUM_STAGES * P slots * 16 int32
             # Per-mblock ready counters (activation-ready, GMM2-ready).
-            "pipe_flags_bytes": (2 * max_mblocks + max_shared_mblocks + 1) * 16 * 4,
+            "pipe_flags_bytes": (
+                2 * max_mblocks + max_shared_mblocks + PIPE_EXTRA_SLOTS
+            ) * 16 * 4,
         }
         symmetric_required = sum(symmetric.values())
         symmetric_heap = _align_up(symmetric_required + 4 * SHMEM_PAGE_SIZE, SHMEM_PAGE_SIZE)
 
+        # gate_up and gmm2_out share one row-strided BF16 workspace: GMM2 for
+        # a row starts only after all activation tiles for that mblock have
+        # consumed gate_up, so the same row slot can be overwritten.
+        gate_up_bytes = max_recv_rows * 2 * inter * 2
+        gmm2_out_bytes = max_recv_rows * h * 2
+        routed_out_bytes = max_recv_rows * max(2 * inter, h) * 2
         local_workspace = {
             "packed_x_bytes": max_slots * h,
             "packed_sf_bytes": max_slots * (h // 32),
             "packed_w_bytes": max_slots * 4,
             "x_fp8_ws_bytes": b_cap * h,
             "x_sf_ws_bytes": b_cap * (h // 32),
-            "gate_up_bytes": max_recv_rows * 2 * inter * 2,
+            "routed_out_bytes": routed_out_bytes,
             "act_fp8_bytes": max_recv_rows * inter,
             "act_sf_bytes": max_recv_rows * (inter // 32),
-            "gmm2_out_bytes": max_recv_rows * h * 2,
         }
         if s > 0:
             local_workspace.update(
@@ -244,6 +254,9 @@ class TritonPlanConfig:
             "meta_expert_counts_bytes": local * 8,
             "meta_mblock_offsets_bytes": (local + 1) * 8,
             "meta_scratch_bytes": e * 8,
+            # Conservative bound for per-vector-worker partial histograms
+            # (64 workers = 32 AIC blocks x 2 vector subcores on Ascend 950).
+            "meta_hist_partial_bytes": 64 * e * 8,
         }
 
         weight_bytes = 0
@@ -284,6 +297,8 @@ class TritonPlanConfig:
             "symmetric_ok": symmetric_heap <= symmetric_budget_bytes,
             **local_workspace,
             **metadata,
+            "gate_up_bytes": gate_up_bytes,
+            "gmm2_out_bytes": gmm2_out_bytes,
             "routed_weight_bytes": routed_weight_bytes,
             "shared_weight_bytes": shared_weight_bytes,
             "shared_pad_weight_bytes": shared_pad_bytes,
