@@ -33,7 +33,10 @@ import triton_dist.language as dl
 import triton.language.extra.cann.extension as ext
 from triton_dist.language.extra import libshmem_device as sh
 
-from deep_ep_experimental.megamoe.numerics import normalize_clamp
+from deep_ep_experimental.megamoe.numerics import (
+    normalize_clamp,
+    normalize_routed_scaling_factor,
+)
 
 from ..buffer import (
     STAGE_COMBINE,
@@ -1314,6 +1317,7 @@ def _fused_finalize(
     H,
     epoch,
     limit,
+    routed_scale,
     pid,
     GRID: tl.constexpr,
     RANK: tl.constexpr,
@@ -1322,6 +1326,7 @@ def _fused_finalize(
     K: tl.constexpr,
     S,
     TOPK_WEIGHTS_TYPE,
+    SCALE_ROUTED: tl.constexpr,
     ADD_STATS,
     FLAG_BASE: tl.constexpr,
     SIGNAL_STRIDE_C: tl.constexpr,
@@ -1367,6 +1372,8 @@ def _fused_finalize(
                 weight = tl.load(topk_weights + b64 * K + k).to(tl.float32)
                 val = val * weight
             acc += val
+        if SCALE_ROUTED:
+            acc = acc * routed_scale
         for s in range(0, S):
             s64 = s.to(tl.int64)
             acc += tl.load(
@@ -1382,7 +1389,7 @@ def _fused_finalize(
 
 
 @triton.jit(do_not_specialize=[
-    "B", "H", "I_R", "I_S", "S", "epoch", "limit",
+    "B", "H", "I_R", "I_S", "S", "epoch", "limit", "routed_scale",
     "TOPK_WEIGHTS_TYPE", "ADD_STATS",
 ])
 def _fused_megamoe_kernel(
@@ -1447,9 +1454,11 @@ def _fused_megamoe_kernel(
     S,
     epoch,
     limit,
+    routed_scale,
     TOPK_WEIGHTS_TYPE,
     ADD_STATS,
     # constexpr geometry
+    SCALE_ROUTED: tl.constexpr,
     RANK: tl.constexpr,
     P: tl.constexpr,
     L: tl.constexpr,
@@ -1648,9 +1657,10 @@ def _fused_megamoe_kernel(
         _fused_finalize(
             returned, scatter_map, topk_weights, shared_out,
             out_y, expert_counts, stats, flags,
-            B, H, epoch, limit, pid * 2 + ext.sub_vec_id(), GRID_V,
+            B, H, epoch, limit, routed_scale,
+            pid * 2 + ext.sub_vec_id(), GRID_V,
             RANK, P, L, K, S,
-            TOPK_WEIGHTS_TYPE, ADD_STATS, FLAG_COMBINE, STRIDE,
+            TOPK_WEIGHTS_TYPE, SCALE_ROUTED, ADD_STATS, FLAG_COMBINE, STRIDE,
         )
 
 
@@ -1671,6 +1681,7 @@ class FusedMegaMoEPlan:
         *,
         buffer,
         activation_clamp=_UNSET,
+        routed_scaling_factor=_UNSET,
     ):
         import torch
 
@@ -1708,6 +1719,11 @@ class FusedMegaMoEPlan:
         )
         # Validate clamp eagerly (host only).
         self._clamp_limit = float(normalize_clamp(self.activation_clamp))
+        self.routed_scaling_factor = normalize_routed_scaling_factor(
+            cfg.routed_scaling_factor
+            if routed_scaling_factor is _UNSET
+            else routed_scaling_factor
+        )
 
         device = buffer.device
         self.device = device
@@ -1950,6 +1966,7 @@ class FusedMegaMoEPlan:
         topk_weights=None,
         cumulative_stats=None,
         activation_clamp=_UNSET,
+        routed_scaling_factor=_UNSET,
     ):
         import torch
 
@@ -1957,6 +1974,10 @@ class FusedMegaMoEPlan:
             limit = self._clamp_limit
         else:
             limit = float(normalize_clamp(activation_clamp))
+        if routed_scaling_factor is _UNSET:
+            routed_scale = self.routed_scaling_factor
+        else:
+            routed_scale = normalize_routed_scaling_factor(routed_scaling_factor)
         (
             batch,
             hidden,
@@ -2034,8 +2055,10 @@ class FusedMegaMoEPlan:
             int(cfg.S),
             epoch,
             limit,
+            routed_scale,
             int(cfg.topk_weights_type),
             add_stats,
+            SCALE_ROUTED=bool(routed_scale != 1.0),
             RANK=int(buffer.rank),
             P=int(cfg.P),
             L=int(cfg.L),

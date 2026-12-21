@@ -10,5 +10,6 @@
   "bs_values": [8192, 12288, 16384],
   "warmup": 2,
   "iters": 10,
-  "seed": 1234
+  "seed": 1234,
+  "activation_clamp": 10
 }

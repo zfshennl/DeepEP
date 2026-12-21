@@ -12,6 +12,9 @@ packed scales are viewed as uint8 rather than converted numerically.  The
 ``fp4_expanded_fp8`` provider implements the offline W4A8 scheme A: every E2M1
 nibble is mapped through the exact E4M3 code table while preserving the raw
 E8M0 scale bytes, so the existing W8A8 GMM kernels consume it unchanged.
+Routed and shared weights may use different source formats (for example
+DSV4.1 routed ``fp4_expanded_fp8`` and shared ``fp8``) through
+``routed_format``/``shared_format``.
 """
 
 from __future__ import annotations
@@ -75,6 +78,19 @@ class PreparedWeights:
     shared_w1_scale: Any = None
     shared_w2_data: Any = None
     shared_w2_scale: Any = None
+    routed_format: str | None = None
+    shared_format: str | None = None
+
+    def __post_init__(self):
+        default = "fp8" if self.format == "mixed" else self.format
+        if self.routed_format is None:
+            self.routed_format = default
+        if self.shared_format is None:
+            self.shared_format = default
+
+    @property
+    def is_mixed(self) -> bool:
+        return self.routed_format != self.shared_format
 
     @property
     def has_routed(self) -> bool:
@@ -397,13 +413,20 @@ def _validate_projection_pair(p1: WeightPair, p2: WeightPair, name: str, *, shar
         raise ValueError(f"{name} routed alignment requires H%64==0 and I%128==0")
 
 
-def _validate_prepared(prepared: PreparedWeights):
-    if prepared.format not in SUPPORTED_FORMATS:
-        raise ValueError(f"unknown PreparedWeights format {prepared.format!r}")
-    if prepared.format not in IMPLEMENTED_FORMATS:
-        raise NotImplementedError(
-            f"PreparedWeights format {prepared.format!r} is reserved for W4A8 and not implemented in v0"
+def _validate_weight_format(label: str, weight_format: str):
+    if weight_format not in SUPPORTED_FORMATS:
+        raise ValueError(
+            f"unknown {label} weight format {weight_format!r}; expected one of {SUPPORTED_FORMATS}"
         )
+    if weight_format not in IMPLEMENTED_FORMATS:
+        raise NotImplementedError(f"{label} weight format {weight_format!r} is not implemented")
+
+
+def _validate_prepared(prepared: PreparedWeights):
+    if prepared.format not in (*SUPPORTED_FORMATS, "mixed"):
+        raise ValueError(f"unknown PreparedWeights format {prepared.format!r}")
+    _validate_weight_format("routed", prepared.routed_format)
+    _validate_weight_format("shared", prepared.shared_format)
     routed_fields = (prepared.w1_data, prepared.w1_scale, prepared.w2_data, prepared.w2_scale)
     shared_fields = (
         prepared.shared_w1_data,
@@ -436,6 +459,8 @@ def prepare_weights_triton(
     shared_l2_weights=None,
     *,
     format: str = "fp8",
+    routed_format: str | None = None,
+    shared_format: str | None = None,
     **aliases,
 ):
     """Prepare W8A8 / offline-expanded W4A8 ND weights for Triton kernels.
@@ -447,11 +472,16 @@ def prepare_weights_triton(
     ``[..., N, K//2]`` (low nibble = even K) and is expanded offline to E4M3
     codes with the same E8M0 scale bytes.  Scales are raw E8M0 bytes reshaped
     to N-major ``[E, N, K/32]`` uint8.
+
+    ``format`` is the default for both sides; ``routed_format`` and
+    ``shared_format`` override it independently so mixed layouts (DSV4.1 routed
+    FP4-expanded + shared FP8) can be prepared through one container.
     """
-    if format not in SUPPORTED_FORMATS:
-        raise ValueError(f"unknown weight format {format!r}; expected one of {SUPPORTED_FORMATS}")
-    if format not in IMPLEMENTED_FORMATS:
-        raise NotImplementedError(f"weight format {format!r} is not implemented")
+    _validate_weight_format("default", format)
+    routed_fmt = format if routed_format is None else routed_format
+    shared_fmt = format if shared_format is None else shared_format
+    _validate_weight_format("routed", routed_fmt)
+    _validate_weight_format("shared", shared_fmt)
 
     alias_map = {
         "l1": "l1_weights",
@@ -486,13 +516,26 @@ def prepare_weights_triton(
     if routed[0] is None and shared[0] is None:
         raise ValueError("Supply routed and/or shared weight pairs")
 
-    prepared = PreparedWeights(format=format)
+    if routed[0] is not None and shared[0] is not None:
+        if routed_fmt != shared_fmt:
+            prepared_format = "mixed"
+        else:
+            prepared_format = routed_fmt
+    elif routed[0] is not None:
+        prepared_format = routed_fmt
+    else:
+        prepared_format = shared_fmt
+    prepared = PreparedWeights(
+        format=prepared_format,
+        routed_format=routed_fmt,
+        shared_format=shared_fmt,
+    )
     if routed[0] is not None:
         p1, dims1 = _prepare_projection(
-            routed[0], "l1_weights", shared=False, gmm1=True, weight_format=format
+            routed[0], "l1_weights", shared=False, gmm1=True, weight_format=routed_fmt
         )
         p2, dims2 = _prepare_projection(
-            routed[1], "l2_weights", shared=False, gmm1=False, weight_format=format
+            routed[1], "l2_weights", shared=False, gmm1=False, weight_format=routed_fmt
         )
         e1, h, n1 = dims1
         e2, i2, h2 = dims2
@@ -505,10 +548,10 @@ def prepare_weights_triton(
         prepared.w2_data, prepared.w2_scale = p2
     if shared[0] is not None:
         p1, dims1 = _prepare_projection(
-            shared[0], "shared_l1_weights", shared=True, gmm1=True, weight_format=format
+            shared[0], "shared_l1_weights", shared=True, gmm1=True, weight_format=shared_fmt
         )
         p2, dims2 = _prepare_projection(
-            shared[1], "shared_l2_weights", shared=True, gmm1=False, weight_format=format
+            shared[1], "shared_l2_weights", shared=True, gmm1=False, weight_format=shared_fmt
         )
         e1, h, n1 = dims1
         e2, i2, h2 = dims2

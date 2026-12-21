@@ -1,10 +1,13 @@
 # Copyright (c) 2026, DeepEP contributors
-"""M4 EP4 validation: parallel metadata scatter and W4A8 offline provider.
+"""M4 EP4 validation: parallel metadata scatter, W4A8 provider and DSV4.1.
 
 Uses one ACLSHMEM session with a larger B_cap so the fused kernel selects the
-parallel (multi-chunk cumsum) metadata scatter path (B_cap*K >= 1024), and
-runs one case with ``prepare_weights_triton(format="fp4_expanded_fp8")`` to
-verify the W4A8 scheme-A provider through the full single-kernel pipeline.
+parallel (multi-chunk cumsum) metadata scatter path (B_cap*K >= 1024), runs
+``prepare_weights_triton(format="fp4_expanded_fp8")`` to verify the W4A8
+scheme-A provider through the full single-kernel pipeline, and covers the
+DSV4.1 mixed routed-FP4/shared-FP8 weight layout plus both
+``routed_scaling_factor=1.5`` placements (folded into ``topk_weights`` or
+applied routed-only in finalize, with shared outputs left unscaled).
 
     ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 ASH_MASTER_PORT=29840 \
     PYTHONPATH=... torchrun --standalone --nproc_per_node=4 \
@@ -71,7 +74,8 @@ def _cases():
             I_s=256,
             clamp=10.0,
             topk_type=0,
-            weight_format="fp8",
+            routed_format="fp8",
+            shared_format="fp8",
             seed=201,
             id_dtype=torch.int64,
         ),
@@ -82,7 +86,8 @@ def _cases():
             I_s=256,
             clamp=None,
             topk_type=1,
-            weight_format="fp8",
+            routed_format="fp8",
+            shared_format="fp8",
             seed=202,
             id_dtype=torch.int32,
         ),
@@ -93,8 +98,54 @@ def _cases():
             I_s=256,
             clamp=10.0,
             topk_type=0,
-            weight_format="fp4_expanded_fp8",
+            routed_format="fp4_expanded_fp8",
+            shared_format="fp4_expanded_fp8",
             seed=203,
+            id_dtype=torch.int64,
+        ),
+        dict(
+            name="dsv41_mixed_fp4r_fp8s_folded",
+            batch=17,
+            S=1,
+            I_s=256,
+            clamp=10.0,
+            topk_type=0,
+            kind="fp8",
+            routed_format="fp4_expanded_fp8",
+            shared_format="fp8",
+            route_weight_scale=1.5,
+            routed_scaling_factor=1.0,
+            seed=204,
+            id_dtype=torch.int32,
+        ),
+        dict(
+            name="dsv41_mixed_fp4r_fp8s_external",
+            batch=17,
+            S=1,
+            I_s=256,
+            clamp=10.0,
+            topk_type=0,
+            kind="fp8",
+            routed_format="fp4_expanded_fp8",
+            shared_format="fp8",
+            route_weight_scale=1.0,
+            routed_scaling_factor=1.5,
+            seed=205,
+            id_dtype=torch.int64,
+        ),
+        dict(
+            name="dsv41_mixed_bf16_external",
+            batch=17,
+            S=1,
+            I_s=256,
+            clamp=10.0,
+            topk_type=0,
+            kind="bf16",
+            routed_format="fp4_expanded_fp8",
+            shared_format="fp8",
+            route_weight_scale=1.0,
+            routed_scaling_factor=1.5,
+            seed=206,
             id_dtype=torch.int64,
         ),
     ]
@@ -124,18 +175,24 @@ def _check_flags(buffer, epoch, rank, world):
                 )
 
 
-def _prepare_weights(rank, world, S, I_s, weight_format, device):
-    fp8_raw = weight_format == "fp8"
+def _prepare_weights(rank, world, S, I_s, routed_format, shared_format, device):
     raw1, raw2 = make_weights(
-        LOCAL_EXPERTS, HIDDEN, INTERMEDIATE, ROUTED_SEED + rank, native_fp8=fp8_raw
+        LOCAL_EXPERTS,
+        HIDDEN,
+        INTERMEDIATE,
+        ROUTED_SEED + rank,
+        native_fp8=routed_format == "fp8",
     )
     kwargs = dict(
         l1_weights=(torch.from_numpy(raw1[0].copy()), torch.from_numpy(raw1[1].copy())),
         l2_weights=(torch.from_numpy(raw2[0].copy()), torch.from_numpy(raw2[1].copy())),
-        format=weight_format,
+        routed_format=routed_format,
+        shared_format=shared_format,
     )
     if S > 0:
-        sraw1, sraw2 = make_weights(S, HIDDEN, I_s, SHARED_SEED + rank, native_fp8=fp8_raw)
+        sraw1, sraw2 = make_weights(
+            S, HIDDEN, I_s, SHARED_SEED + rank, native_fp8=shared_format == "fp8"
+        )
         kwargs["shared_l1_weights"] = (
             torch.from_numpy(sraw1[0].copy()),
             torch.from_numpy(sraw1[1].copy()),
@@ -158,7 +215,12 @@ def _prepare_weights(rank, world, S, I_s, weight_format, device):
     ):
         value = getattr(prepared, name)
         fields[name] = None if value is None else value.to(device)
-    return PreparedWeights(format=prepared.format, **fields)
+    return PreparedWeights(
+        format=prepared.format,
+        routed_format=prepared.routed_format,
+        shared_format=prepared.shared_format,
+        **fields,
+    )
 
 
 def _cpu_golden(
@@ -171,23 +233,26 @@ def _cpu_golden(
     I_s,
     clamp,
     topk_type,
-    weight_format,
+    routed_format,
+    shared_format,
+    routed_scaling_factor=1.0,
 ):
-    fp8_unpack = weight_format == "fp8"
+    routed_fp8 = routed_format == "fp8"
+    shared_fp8 = shared_format == "fp8"
     batch, topk = routes.shape
     slot_values = np.zeros((batch, topk, HIDDEN), dtype=np.float32)
     for owner in range(world):
         raw1, raw2 = make_weights(
             LOCAL_EXPERTS, HIDDEN, INTERMEDIATE,
-            ROUTED_SEED + owner, native_fp8=fp8_unpack,
+            ROUTED_SEED + owner, native_fp8=routed_fp8,
         )
         for le in range(LOCAL_EXPERTS):
             expert = owner * LOCAL_EXPERTS + le
             token_idx, k_idx = np.where(routes == expert)
             if token_idx.size == 0:
                 continue
-            w1 = unpack_weight((raw1[0][le], raw1[1][le]), fp8=fp8_unpack)
-            w2 = unpack_weight((raw2[0][le], raw2[1][le]), fp8=fp8_unpack)
+            w1 = unpack_weight((raw1[0][le], raw1[1][le]), fp8=routed_fp8)
+            w2 = unpack_weight((raw2[0][le], raw2[1][le]), fp8=routed_fp8)
             route_arg = route_w[token_idx, k_idx] if topk_type == 1 else None
             result = expert_forward(x_deq[token_idx], w1, w2, clamp, route_arg)
             if topk_type == 0:
@@ -196,15 +261,17 @@ def _cpu_golden(
             del w1, w2
         del raw1, raw2
     acc = slot_values.sum(axis=1)
+    if routed_scaling_factor != 1.0:
+        acc = acc * np.float32(routed_scaling_factor)
     if S > 0:
         sraw1, sraw2 = make_weights(
-            S, HIDDEN, I_s, SHARED_SEED + rank, native_fp8=fp8_unpack
+            S, HIDDEN, I_s, SHARED_SEED + rank, native_fp8=shared_fp8
         )
         sw1 = np.stack(
-            [unpack_weight((sraw1[0][s], sraw1[1][s]), fp8=fp8_unpack) for s in range(S)]
+            [unpack_weight((sraw1[0][s], sraw1[1][s]), fp8=shared_fp8) for s in range(S)]
         )
         sw2 = np.stack(
-            [unpack_weight((sraw2[0][s], sraw2[1][s]), fp8=fp8_unpack) for s in range(S)]
+            [unpack_weight((sraw2[0][s], sraw2[1][s]), fp8=shared_fp8) for s in range(S)]
         )
         shared = shared_expert_forward(x_deq, sw1, sw2, clamp)
         for s in range(S):
@@ -218,6 +285,10 @@ def run(rank, world, buffer):
             n for n in os.environ.get("TRITON_M4_CASES", "").split(",") if n
         } and os.environ.get("TRITON_M4_CASES"):
             continue
+        routed_format = case["routed_format"]
+        shared_format = case["shared_format"]
+        routed_scaling_factor = case.get("routed_scaling_factor", 1.0)
+        route_weight_scale = case.get("route_weight_scale", 1.0)
         cfg = TritonPlanConfig(
             P=world,
             L=LOCAL_EXPERTS,
@@ -230,6 +301,7 @@ def run(rank, world, buffer):
             shared_intermediate_hidden=case["I_s"],
             activation_clamp=case["clamp"],
             topk_weights_type=case["topk_type"],
+            routed_scaling_factor=routed_scaling_factor,
         )
         batch = case["batch"]
         routes = _routes(batch, world, LOCAL_EXPERTS, case["seed"], rank)
@@ -238,25 +310,49 @@ def run(rank, world, buffer):
         x_bf = bf16(rng.normal(0, 0.2, (batch, HIDDEN)).astype(np.float32))
         x_codes, x_scale = quantize_input(x_bf)
         x_deq = dequantize_input(x_codes, x_scale)
-        x_dev = (
-            torch.from_numpy(np.ascontiguousarray(x_codes))
-            .to(buffer.device)
-            .view(torch.float8_e4m3fn)
-        )
-        x_sf_dev = torch.from_numpy(np.ascontiguousarray(x_scale)).to(buffer.device)
+        if case.get("kind", "fp8") == "bf16":
+            x_dev = torch.from_numpy(np.ascontiguousarray(x_bf)).to(buffer.device).to(torch.bfloat16)
+            x_sf_dev = None
+        else:
+            x_dev = (
+                torch.from_numpy(np.ascontiguousarray(x_codes))
+                .to(buffer.device)
+                .view(torch.float8_e4m3fn)
+            )
+            x_sf_dev = torch.from_numpy(np.ascontiguousarray(x_scale)).to(buffer.device)
         route_w = rng.normal(0, 1, (batch, TOPK)).astype(np.float32)
         route_w[0, 0] = 0.0
+        if route_weight_scale != 1.0:
+            route_w = route_w * np.float32(route_weight_scale)
         route_w_dev = torch.from_numpy(np.ascontiguousarray(route_w)).to(buffer.device)
         topk_dev = m2._device_topk(routes, buffer.device, dtype=case["id_dtype"])
         prepared = _prepare_weights(
-            rank, world, case["S"], case["I_s"], case["weight_format"], buffer.device
+            rank,
+            world,
+            case["S"],
+            case["I_s"],
+            routed_format,
+            shared_format,
+            buffer.device,
         )
         plan = FusedMegaMoEPlan(cfg, prepared, buffer=buffer)
         if not plan.use_parallel_scatter:
             raise AssertionError("M4 test expects parallel metadata scatter path")
-        if prepared.format != case["weight_format"]:
+        expected_format = (
+            "mixed"
+            if case["S"] > 0 and routed_format != shared_format
+            else routed_format
+        )
+        if prepared.format != expected_format:
             raise AssertionError(
-                f"prepared format {prepared.format} != {case['weight_format']}"
+                f"prepared format {prepared.format} != {expected_format}"
+            )
+        if (
+            prepared.routed_format != routed_format
+            or prepared.shared_format != shared_format
+        ):
+            raise AssertionError(
+                "prepared routed/shared formats differ from case configuration"
             )
         out = plan.forward(
             x_dev, x_sf_dev, topk_idx=topk_dev, topk_weights=route_w_dev
@@ -273,7 +369,9 @@ def run(rank, world, buffer):
             case["I_s"],
             case["clamp"],
             case["topk_type"],
-            case["weight_format"],
+            routed_format,
+            shared_format,
+            routed_scaling_factor,
         )
         got = out.float().cpu().numpy()
         metrics = golden_error_metrics(got, expected)

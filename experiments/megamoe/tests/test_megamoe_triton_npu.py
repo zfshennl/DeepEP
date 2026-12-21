@@ -368,6 +368,76 @@ def test_finalize_type0_type1_negative_weights_and_stats():
     np.testing.assert_array_equal(stats.cpu().numpy(), np.array([8, 9, 10, 11], dtype=np.int32))
 
 
+def test_finalize_routed_scaling_factor_only_scales_routed():
+    batch, hidden, topk, experts = 11, 256, 2, 2
+    rng = np.random.default_rng(19)
+    rows = batch * topk + 4
+    returned = _to_device(
+        bf16(rng.normal(0, 0.5, (rows, hidden)).astype(np.float32)), torch.bfloat16
+    )
+    shared = _to_device(
+        bf16(rng.normal(0, 0.5, (experts, batch, hidden)).astype(np.float32)),
+        torch.bfloat16,
+    )
+    scatter = torch.randint(0, rows, (batch, topk), dtype=torch.int64, device="npu:0")
+    base_weights_np = rng.normal(0, 1, (batch, topk)).astype(np.float32)
+    base_weights_np[0, 0] = 0.0
+    ret_np = returned.float().cpu().numpy()
+    shared_np = shared.float().cpu().numpy()
+    scatter_np = scatter.cpu().numpy()
+    factor = 1.5
+    for topk_type in (0, 1):
+        for folded in (True, False):
+            weights_np = (
+                base_weights_np * np.float32(factor)
+                if folded
+                else base_weights_np.copy()
+            )
+            weights = _to_device(weights_np)
+            cfg = TritonPlanConfig(
+                H=hidden,
+                I=128,
+                S=experts,
+                routed_scaling_factor=1.0 if folded else factor,
+            )
+            out = torch.empty((batch, hidden), dtype=torch.bfloat16, device="npu:0")
+            FinalizeModule(cfg, topk_weights_type=topk_type).run(
+                returned, scatter, weights, shared, out=out
+            )
+            torch.npu.synchronize()
+            routed = np.zeros((batch, hidden), dtype=np.float32)
+            for b in range(batch):
+                for k in range(topk):
+                    value = ret_np[scatter_np[b, k]]
+                    if topk_type == 0:
+                        value = value * weights_np[b, k]
+                    routed[b] += value
+            if not folded:
+                routed = routed * np.float32(factor)
+            expected = bf16(routed + shared_np.sum(axis=0))
+            np.testing.assert_array_equal(out.float().cpu().numpy(), expected)
+
+    # Forward-time override is host-only and uses the same routed-only rule.
+    out = torch.empty((batch, hidden), dtype=torch.bfloat16, device="npu:0")
+    FinalizeModule(routed_scaling_factor=1.0).run(
+        returned,
+        scatter,
+        _to_device(base_weights_np),
+        shared,
+        out=out,
+        routed_scaling_factor=factor,
+    )
+    torch.npu.synchronize()
+    routed = np.zeros((batch, hidden), dtype=np.float32)
+    for b in range(batch):
+        for k in range(topk):
+            routed[b] += ret_np[scatter_np[b, k]] * base_weights_np[b, k]
+    np.testing.assert_array_equal(
+        out.float().cpu().numpy(),
+        bf16(routed * np.float32(factor) + shared_np.sum(axis=0)),
+    )
+
+
 def test_fp4_expanded_fp8_weights_run_existing_w8a8_kernel():
     hidden, intermediate, batch, seed = 256, 128, 3, 501
     raw1, raw2 = make_weights(1, hidden, intermediate, seed, native_fp8=False)
