@@ -1,0 +1,452 @@
+# Copyright (c) 2026, DeepEP contributors
+"""Offline W8A8 weight preparation for the MegaMoE Triton kernels.
+
+Raw ND FP8 weights use the repository's ``[E, N, K]`` layout with a gate/up
+concatenated first dimension for GMM1 and N-major E8M0 scales.  The Triton
+kernels consume ``[E, K, N]`` E4M3 data and ``[E, N, K/32]`` uint8 scales so
+that ``tl.dot_scaled`` can load ``[K_tile, N_tile]`` and ``[N_tile, K/32]``
+tiles directly without a runtime transpose.
+
+Only byte reinterpretation is applied to scales.  In particular, int16/int32
+packed scales are viewed as uint8 rather than converted numerically, and W4A8
+formats are represented in the public ``format`` field for future providers.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+import numpy as np
+
+
+SUPPORTED_FORMATS = ("fp8", "fp4_expanded_fp8")
+IMPLEMENTED_FORMATS = ("fp8",)
+
+
+class WeightPair(NamedTuple):
+    data: Any
+    scale: Any
+
+
+@dataclass
+class PreparedWeights:
+    """Container for prepared W8A8 weights.
+
+    Routed and shared entries are optional so the same interface can be used by
+    a routed-only pipeline, a shared-only operator, or both.
+    """
+
+    format: str = "fp8"
+    w1_data: Any = None
+    w1_scale: Any = None
+    w2_data: Any = None
+    w2_scale: Any = None
+    shared_w1_data: Any = None
+    shared_w1_scale: Any = None
+    shared_w2_data: Any = None
+    shared_w2_scale: Any = None
+
+    @property
+    def has_routed(self) -> bool:
+        return self.w1_data is not None
+
+    @property
+    def has_shared(self) -> bool:
+        return self.shared_w1_data is not None
+
+    @property
+    def num_routed(self) -> int:
+        return 0 if self.w1_data is None else int(self.w1_data.shape[0])
+
+    @property
+    def num_shared(self) -> int:
+        return 0 if self.shared_w1_data is None else int(self.shared_w1_data.shape[0])
+
+    @property
+    def hidden(self) -> int | None:
+        if self.w1_data is not None:
+            return int(self.w1_data.shape[1])
+        if self.shared_w1_data is not None:
+            return int(self.shared_w1_data.shape[1])
+        return None
+
+    @property
+    def intermediate(self) -> int | None:
+        if self.w1_data is not None:
+            return int(self.w1_data.shape[2]) // 2
+        return None
+
+    @property
+    def shared_intermediate(self) -> int | None:
+        if self.shared_w1_data is not None:
+            return int(self.shared_w1_data.shape[2]) // 2
+        return None
+
+    @property
+    def w1(self) -> WeightPair:
+        return WeightPair(self.w1_data, self.w1_scale)
+
+    @property
+    def w2(self) -> WeightPair:
+        return WeightPair(self.w2_data, self.w2_scale)
+
+    @property
+    def shared_w1(self) -> WeightPair:
+        return WeightPair(self.shared_w1_data, self.shared_w1_scale)
+
+    @property
+    def shared_w2(self) -> WeightPair:
+        return WeightPair(self.shared_w2_data, self.shared_w2_scale)
+
+    @property
+    def routed(self) -> tuple[WeightPair, WeightPair]:
+        return self.w1, self.w2
+
+    @property
+    def shared(self) -> tuple[WeightPair, WeightPair]:
+        return self.shared_w1, self.shared_w2
+
+    def __iter__(self):
+        # Four-pair unpacking follows the design sketch:
+        # w1, w2, sw1, sw2 = prepare_weights_triton(...)
+        yield self.w1
+        yield self.w2
+        yield self.shared_w1
+        yield self.shared_w2
+
+    def validate(self) -> "PreparedWeights":
+        _validate_prepared(self)
+        return self
+
+
+def _torch():
+    import torch
+
+    return torch
+
+
+def _as_torch(value: Any, name: str):
+    torch = _torch()
+    if isinstance(value, torch.Tensor):
+        return value
+    if isinstance(value, np.ndarray):
+        return torch.from_numpy(np.ascontiguousarray(value))
+    raise TypeError(f"{name} must be a torch.Tensor or numpy.ndarray, got {type(value).__name__}")
+
+
+def _split_pair(value: Any, name: str):
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        raise TypeError(f"{name} must be a (data, scale) pair")
+    return value[0], value[1]
+
+
+def _assert_nd_storage(tensor, name: str):
+    if getattr(tensor.device, "type", None) != "npu":
+        return
+    try:
+        import torch_npu
+
+        fmt = torch_npu.get_npu_format(tensor)
+    except Exception:
+        return
+    # ND format codes are 0/2; some torch_npu builds report a contiguous
+    # format-30 tensor as ND-compatible.  Physical NZ weights must never enter
+    # the linear transpose/byte-view path.
+    if fmt not in (0, 2) and not (fmt == 30 and tensor.is_contiguous()):
+        raise ValueError(
+            f"{name} requires contiguous ND storage, got NPU format {fmt}; "
+            "do not pass npu_format_cast NZ weights"
+        )
+
+
+def _weight_to_fp8(weight: Any, name: str):
+    torch = _torch()
+    tensor = _as_torch(weight, name)
+    _assert_nd_storage(tensor, name)
+    if tensor.dtype == torch.uint8:
+        # Accept byte-viewed CPU/NUMPY fixtures as E4M3 codes.  Bytes are not
+        # transformed, only reinterpreted as the E4M3 storage dtype.
+        pass
+    elif tensor.dtype != torch.float8_e4m3fn:
+        raise TypeError(f"{name} must be float8_e4m3fn (or uint8 byte view), got {tensor.dtype}")
+    if tensor.ndim not in (2, 3):
+        raise ValueError(f"{name} must be 2D or 3D, got shape {tuple(tensor.shape)}")
+    if not tensor.is_contiguous():
+        tensor = tensor.contiguous()
+    return tensor
+
+
+def _scale_bytes(scale: Any, name: str, expected_device):
+    torch = _torch()
+    tensor = _as_torch(scale, name)
+    _assert_nd_storage(tensor, name)
+    if expected_device is not None and tensor.device != expected_device:
+        raise ValueError(f"{name} device {tensor.device} does not match weight device {expected_device}")
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    allowed = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.uint16, torch.uint32)
+    byte_dtypes = (torch.uint8, torch.int8)
+    if e8m0 is not None:
+        byte_dtypes = (*byte_dtypes, e8m0)
+    if tensor.dtype in (torch.uint16, torch.uint32):
+        # Constructed only by unusual callers; viewing as uint8 preserves bytes.
+        pass
+    elif tensor.dtype not in allowed and tensor.dtype not in byte_dtypes:
+        raise TypeError(
+            f"{name} must be uint8/int8/int16/int32 packed E8M0 bytes (no numeric cast), got {tensor.dtype}"
+        )
+    if not tensor.is_contiguous():
+        tensor = tensor.contiguous()
+    if tensor.dtype in byte_dtypes:
+        byte_view = tensor.view(torch.uint8)
+    else:
+        byte_view = tensor.view(torch.uint8)
+    # ``view(uint8)`` expands the last dimension for int16/int32 on contiguous
+    # tensors.  Shape normalization (including the 2D shared single-expert
+    # case) is handled by ``_prepare_scale``.
+    return byte_view
+
+
+def _prepare_scale(scale: Any, name: str, experts: int, n: int, k: int, device, *, squeezed_expert_dim: bool = False):
+    if k % 32:
+        raise ValueError(f"{name}: K={k} must be divisible by 32 for exact E8M0 scale groups")
+    k_blocks = k // 32
+    byte_view = _scale_bytes(scale, name, device)
+    if squeezed_expert_dim:
+        # A 2D shared weight has no explicit S=1 axis; its scale may be
+        # [N,K/64,2] or [N,K/64] (packed), so normalize by total bytes.
+        if byte_view.numel() != n * k_blocks:
+            raise ValueError(
+                f"{name} must contain {n * k_blocks} E8M0 bytes for N={n}, K/32={k_blocks}, "
+                f"got shape {tuple(byte_view.shape)}"
+            )
+        return byte_view.reshape(1, n, k_blocks).clone()
+    if byte_view.ndim < 3 or tuple(byte_view.shape[:2]) != (experts, n):
+        raise ValueError(
+            f"{name} first two dimensions must be [{experts}, {n}], got {tuple(byte_view.shape)}"
+        )
+    tail = 1
+    for dim in byte_view.shape[2:]:
+        tail *= int(dim)
+    if tail != k_blocks:
+        raise ValueError(
+            f"{name} must contain {k_blocks} E8M0 bytes per row (K/32={k_blocks}), "
+            f"got shape {tuple(byte_view.shape)}"
+        )
+    # Own an independent contiguous uint8 buffer with N-major [E, N, K/32].
+    return byte_view.reshape(experts, n, k_blocks).clone()
+
+
+def _prepare_projection(pair: Any, name: str, *, shared: bool, gmm1: bool):
+    torch = _torch()
+    raw_weight, raw_scale = _split_pair(pair, name)
+    weight = _weight_to_fp8(raw_weight, f"{name}.data")
+    squeezed_expert_dim = False
+    if shared:
+        if weight.ndim == 2:
+            squeezed_expert_dim = True
+            weight = weight.unsqueeze(0)
+        elif weight.ndim != 3:
+            raise ValueError(f"{name}.data must be 2D [N,K] or 3D [S,N,K], got {tuple(weight.shape)}")
+    else:
+        if weight.ndim != 3:
+            raise ValueError(f"{name}.data must be 3D [L,N,K], got {tuple(weight.shape)}")
+    experts, n, k = (int(v) for v in weight.shape)
+    if experts <= 0 or n <= 0 or k <= 0:
+        raise ValueError(f"{name}.data invalid empty/inverted shape {tuple(weight.shape)}")
+    if experts > (8 if shared else 128):
+        raise ValueError(f"{name}.data has too many experts ({experts})")
+    if gmm1:
+        if n % 2:
+            raise ValueError(f"{name}.data N must be even (gate and up halves), got N={n}")
+        intermediate = n // 2
+        if intermediate % 32:
+            raise ValueError(f"{name}.data intermediate width must be divisible by 32, got {intermediate}")
+        if not shared and intermediate % 128:
+            raise ValueError(f"routed {name}.data intermediate width must be divisible by 128, got {intermediate}")
+        if k % 64:
+            raise ValueError(f"{name}.data hidden K must be divisible by 64, got K={k}")
+    else:
+        # GMM2 raw shape is [E, H, I] (N=H, K=I).
+        if n % 64:
+            raise ValueError(f"{name}.data hidden N must be divisible by 64, got N={n}")
+        if k % 32:
+            raise ValueError(f"{name}.data intermediate K must be divisible by 32, got K={k}")
+        if not shared and k % 128:
+            raise ValueError(f"routed {name}.data intermediate width must be divisible by 128, got K={k}")
+
+    scale = _prepare_scale(
+        raw_scale,
+        f"{name}.scale",
+        experts,
+        n,
+        k,
+        weight.device,
+        squeezed_expert_dim=squeezed_expert_dim,
+    )
+
+    # [E, N, K] -> [E, K, N], preserving E4M3 codes byte-for-byte.
+    transposed = weight.transpose(1, 2).contiguous()
+    if transposed.dtype == torch.uint8:
+        transposed = transposed.view(torch.float8_e4m3fn)
+    elif transposed.dtype != torch.float8_e4m3fn:
+        raise TypeError(f"{name}.data output must be float8_e4m3fn")
+    if scale.device != transposed.device:
+        raise ValueError(f"{name}.scale device mismatch")
+    return WeightPair(transposed, scale), (experts, k, n)
+
+
+def _validate_projection_pair(p1: WeightPair, p2: WeightPair, name: str, *, shared: bool):
+    torch = _torch()
+    for pair, label in ((p1, f"{name}_w1"), (p2, f"{name}_w2")):
+        data, scale = pair
+        if not isinstance(data, torch.Tensor) or not isinstance(scale, torch.Tensor):
+            raise TypeError(f"{label} must contain torch tensors")
+        if data.dtype != torch.float8_e4m3fn:
+            raise TypeError(f"{label}.data must be float8_e4m3fn, got {data.dtype}")
+        if scale.dtype != torch.uint8:
+            raise TypeError(f"{label}.scale must be uint8, got {scale.dtype}")
+        if not data.is_contiguous() or not scale.is_contiguous():
+            raise ValueError(f"{label} prepared tensors must be contiguous")
+        if data.device != scale.device:
+            raise ValueError(f"{label} data/scale must share device")
+    w1_data, w1_scale = p1
+    w2_data, w2_scale = p2
+    if w1_data.ndim != 3 or w2_data.ndim != 3:
+        raise ValueError(f"{name} prepared weights must be 3D")
+    e1, k1, n1 = (int(v) for v in w1_data.shape)
+    e2, k2, n2 = (int(v) for v in w2_data.shape)
+    if e1 <= 0 or e2 != e1:
+        raise ValueError(f"{name} prepared expert counts differ")
+    if n1 % 2:
+        raise ValueError(f"{name} GMM1 N must be even")
+    inter = n1 // 2
+    if k2 != inter or n2 != k1:
+        raise ValueError(
+            f"{name} incompatible prepared projections: GMM1 [{e1},{k1},{n1}] and GMM2 [{e2},{k2},{n2}]"
+        )
+    if k1 % 32 or inter % 32:
+        raise ValueError(f"{name} prepared K axes must be divisible by 32")
+    if k1 % 64:
+        raise ValueError(f"{name} prepared hidden axis must be divisible by 64")
+    if tuple(w1_scale.shape) != (e1, n1, k1 // 32):
+        raise ValueError(f"{name} w1_scale shape must be [{e1},{n1},{k1 // 32}]")
+    if tuple(w2_scale.shape) != (e2, n2, inter // 32):
+        raise ValueError(f"{name} w2_scale shape must be [{e2},{n2},{inter // 32}]")
+    if not shared and (k1 % 64 or inter % 128):
+        raise ValueError(f"{name} routed alignment requires H%64==0 and I%128==0")
+
+
+def _validate_prepared(prepared: PreparedWeights):
+    if prepared.format not in SUPPORTED_FORMATS:
+        raise ValueError(f"unknown PreparedWeights format {prepared.format!r}")
+    if prepared.format not in IMPLEMENTED_FORMATS:
+        raise NotImplementedError(
+            f"PreparedWeights format {prepared.format!r} is reserved for W4A8 and not implemented in v0"
+        )
+    routed_fields = (prepared.w1_data, prepared.w1_scale, prepared.w2_data, prepared.w2_scale)
+    shared_fields = (
+        prepared.shared_w1_data,
+        prepared.shared_w1_scale,
+        prepared.shared_w2_data,
+        prepared.shared_w2_scale,
+    )
+    if any(v is not None for v in routed_fields) and not all(v is not None for v in routed_fields):
+        raise ValueError("prepared routed weights require all of w1/w1_scale/w2/w2_scale")
+    if any(v is not None for v in shared_fields) and not all(v is not None for v in shared_fields):
+        raise ValueError("prepared shared weights require all of shared_w1/shared_w1_scale/shared_w2/shared_w2_scale")
+    if not any(v is not None for v in routed_fields) and not any(v is not None for v in shared_fields):
+        raise ValueError("PreparedWeights contains no routed or shared weights")
+    if all(v is not None for v in routed_fields):
+        _validate_projection_pair(prepared.w1, prepared.w2, "routed", shared=False)
+    if all(v is not None for v in shared_fields):
+        _validate_projection_pair(prepared.shared_w1, prepared.shared_w2, "shared", shared=True)
+    if prepared.has_routed and prepared.has_shared:
+        if prepared.hidden != int(prepared.shared_w1_data.shape[1]):
+            raise ValueError("routed and shared weights must share the same hidden width")
+        routed_dev = prepared.w1_data.device
+        if prepared.shared_w1_data.device != routed_dev:
+            raise ValueError("routed and shared prepared weights must share device")
+
+
+def prepare_weights_triton(
+    l1_weights=None,
+    l2_weights=None,
+    shared_l1_weights=None,
+    shared_l2_weights=None,
+    *,
+    format: str = "fp8",
+    **aliases,
+):
+    """Prepare W8A8 (and reserve W4A8) ND weights for Triton kernels.
+
+    Parameters are ``(data, scale)`` pairs.  Routed weights are 3D
+    ``[L, N, K]`` (or 2D only for shared single-expert weights); shared 2D
+    weights are normalized to ``[1, N, K]``.  Scales are interpreted as raw
+    E8M0 bytes and reshaped to N-major ``[E, N, K/32]`` uint8.
+    """
+    if format not in SUPPORTED_FORMATS:
+        raise ValueError(f"unknown weight format {format!r}; expected one of {SUPPORTED_FORMATS}")
+    if format not in IMPLEMENTED_FORMATS:
+        raise NotImplementedError("W4A8 weight providers are reserved for a later milestone; use format='fp8'")
+
+    alias_map = {
+        "l1": "l1_weights",
+        "l2": "l2_weights",
+        "shared_l1": "shared_l1_weights",
+        "shared_l2": "shared_l2_weights",
+        "raw_l1": "l1_weights",
+        "raw_l2": "l2_weights",
+        "raw_shared_l1": "shared_l1_weights",
+        "raw_shared_l2": "shared_l2_weights",
+    }
+    values = {
+        "l1_weights": l1_weights,
+        "l2_weights": l2_weights,
+        "shared_l1_weights": shared_l1_weights,
+        "shared_l2_weights": shared_l2_weights,
+    }
+    for key, value in aliases.items():
+        if key not in alias_map:
+            raise TypeError(f"unexpected keyword argument {key!r}")
+        target = alias_map[key]
+        if values[target] is not None:
+            raise TypeError(f"duplicate specification of {target}")
+        values[target] = value
+
+    routed = (values["l1_weights"], values["l2_weights"])
+    shared = (values["shared_l1_weights"], values["shared_l2_weights"])
+    if (routed[0] is None) != (routed[1] is None):
+        raise ValueError("Supply both routed projections (l1_weights and l2_weights), or neither")
+    if (shared[0] is None) != (shared[1] is None):
+        raise ValueError("Supply both shared projections (shared_l1_weights and shared_l2_weights), or neither")
+    if routed[0] is None and shared[0] is None:
+        raise ValueError("Supply routed and/or shared weight pairs")
+
+    prepared = PreparedWeights(format=format)
+    if routed[0] is not None:
+        p1, dims1 = _prepare_projection(routed[0], "l1_weights", shared=False, gmm1=True)
+        p2, dims2 = _prepare_projection(routed[1], "l2_weights", shared=False, gmm1=False)
+        e1, h, n1 = dims1
+        e2, i2, h2 = dims2
+        if e1 != e2 or i2 != n1 // 2 or h2 != h:
+            raise ValueError(
+                "routed GMM1/GMM2 shapes are inconsistent: "
+                f"GMM1 [L,H,2I]={[e1, h, n1]}, GMM2 got [L,I,H]={[e2, i2, h2]}"
+            )
+        prepared.w1_data, prepared.w1_scale = p1
+        prepared.w2_data, prepared.w2_scale = p2
+    if shared[0] is not None:
+        p1, dims1 = _prepare_projection(shared[0], "shared_l1_weights", shared=True, gmm1=True)
+        p2, dims2 = _prepare_projection(shared[1], "shared_l2_weights", shared=True, gmm1=False)
+        e1, h, n1 = dims1
+        e2, i2, h2 = dims2
+        if e1 != e2 or i2 != n1 // 2 or h2 != h:
+            raise ValueError(
+                "shared GMM1/GMM2 shapes are inconsistent: "
+                f"GMM1 [S,H,2I_s]={[e1, h, n1]}, GMM2 got [S,I_s,H]={[e2, i2, h2]}"
+            )
+        prepared.shared_w1_data, prepared.shared_w1_scale = p1
+        prepared.shared_w2_data, prepared.shared_w2_scale = p2
+    prepared.validate()
+    return prepared
