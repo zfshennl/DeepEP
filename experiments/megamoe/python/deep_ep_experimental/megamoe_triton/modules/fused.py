@@ -1608,13 +1608,13 @@ def _fused_megamoe_kernel(
                 H, pid, GRID, L, TILE_BN,
                 G2_EVENT, STRIDE, G2_BASE, RANK,
             )
-        else:
             if S > 0:
                 _fused_shared_epilogue(
                     shared_gate_up, shared_act_fp8, shared_act_sf,
                     limit, B, I_S, S, pid, pipe_flags, GRID,
                     SHARED_BASE, STRIDE, RANK,
                 )
+        else:
             _fused_combine_send(
                 gmm2_out, returned, recv_counts, source_offsets,
                 expert_offsets, mblock_offsets, all_bucket_offsets,

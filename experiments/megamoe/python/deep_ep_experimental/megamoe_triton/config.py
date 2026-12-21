@@ -19,6 +19,9 @@ from deep_ep_experimental.megamoe.numerics import (
 SHMEM_PAGE_SIZE = 2 * 1024 * 1024
 ACLSHMEM_MAX_LOCAL_SIZE = 40 * 1024 * 1024 * 1024
 LOCAL_HBM_BUDGET_BYTES = 40 * 1024 * 1024 * 1024
+# Symmetric shared-ready flag slots are sized for the maximum supported S so a
+# buffer built with an S=0 geometry can be reused by plans with shared experts.
+MAX_SHARED_EXPERTS = 8
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -183,7 +186,7 @@ class TritonPlanConfig:
         inter_s_pad = _align_up(inter_s, 64)
 
         max_mblocks = (max_recv_rows + 63) // 64 + local
-        max_shared_mblocks = s * ((b_cap + 31) // 32) if s > 0 else 0
+        max_shared_mblocks = MAX_SHARED_EXPERTS * ((b_cap + 31) // 32)
         symmetric = {
             "count_matrix_bytes": p * p * local * 8,
             "recv_x_bytes": max_recv_rows * h,
