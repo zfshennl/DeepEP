@@ -1,0 +1,1648 @@
+# Copyright (c) 2026, DeepEP contributors
+"""M2.5 single-launch fused W8A8 MegaMoE kernel (debug/target milestone).
+
+This module converges the verified M1/M2 module logic into one mixed Cube/Vector
+Triton kernel launch.  Explicit ``scope(core_mode=...)`` regions separate the
+roles and ``sync_block_all("all", event)`` provides the per-rank phase barrier.
+All inter-rank data exchange keeps the M2 protocol: 64-byte epoch signal slots,
+UDMA ``putmem_nbi`` + ``quiet_lowlevel`` + ``dl.notify``, and
+``dl.wait`` + ``consume_token`` before reading remote payloads.
+
+The kernel is intentionally staged through local GM workspaces (gate/up,
+activation, GMM2, shared intermediates).  This makes the single-launch fusion
+correct and deterministic first; later milestones can pipeline/overlap the
+Cube and Vector phases without leaving the single kernel.
+"""
+
+from __future__ import annotations
+
+import triton
+import triton.language as tl
+import triton_dist.language as dl
+import triton.language.extra.cann.extension as ext
+from triton_dist.language.extra import libshmem_device as sh
+
+from deep_ep_experimental.megamoe.numerics import normalize_clamp
+
+from ..buffer import (
+    STAGE_COMBINE,
+    STAGE_DISPATCH,
+    STAGE_METADATA,
+)
+from .metadata import MetadataModule
+
+
+UDMA_MAX_BYTES = 256 * 1024 * 1024
+_UNSET = object()
+
+# Fixed kernel tile sizes.  K=64 works for H (64-aligned), routed I (128-aligned)
+# and all shared I_s values (32-aligned, with K padded to a multiple of 64 for
+# shared GMM2).  A 32-element BLOCK_K triggers a dot_scaled lowering issue on
+# this compiler, so 64 is the minimum safe tile.  All tiles are powers of two.
+_GMM_BM = 64
+_GMM_BN = 64
+_GMM_BK = 64
+_SH_BM = 32
+_SH_BN = 64
+_SH_BK1 = 64
+_SH_BK2 = 64
+_EPI_BM = 32
+_EPI_BN = 64
+_PACK_BM = 16
+_PACK_BH = 256
+_SELF_ROW_CHUNK = 16
+_SELF_BLOCK_H = 256
+_SELF_BLOCK_SF = 64
+_FINAL_BLOCK_H = 1024
+
+
+@triton.jit
+def _fused_input_quant(
+    x_bf16,
+    x_fp8,
+    x_sf,
+    B,
+    H,
+    pid,
+    GRID: tl.constexpr,
+    QBM: tl.constexpr,
+):
+    BH: tl.constexpr = 64
+    QG: tl.constexpr = 2
+    sf_total = H // 32
+    m_tiles = tl.cdiv(B, QBM)
+    h_tiles = H // BH
+    total_tasks = m_tiles * h_tiles
+    q_rows = tl.arange(0, QBM)
+    q_cols = tl.arange(0, BH)
+    q_g = tl.arange(0, QG)
+    for task in range(pid, total_tasks, GRID):
+        mt = task // h_tiles
+        ht = task % h_tiles
+        rows = mt * QBM + q_rows
+        rmask = rows < B
+        cols = ht * BH + q_cols
+        values = tl.load(
+            x_bf16 + rows[:, None].to(tl.int64) * H + cols[None, :],
+            mask=rmask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        groups = values.reshape(QBM, QG, 32)
+        amax = tl.max(tl.abs(groups), axis=2)
+        e = tl.where(amax > 0.0, tl.floor(tl.log2(amax)) - 8.0, -127.0)
+        e = tl.maximum(e, -127.0)
+        q = groups * tl.exp2(-e)[:, :, None]
+        q = tl.minimum(tl.maximum(q, -448.0), 448.0)
+        tl.store(
+            x_fp8 + rows[:, None].to(tl.int64) * H + cols[None, :],
+            q.reshape(QBM, BH).to(x_fp8.dtype.element_ty),
+            mask=rmask[:, None],
+        )
+        gcols = ht * QG + q_g
+        tl.store(
+            x_sf + rows[:, None].to(tl.int64) * sf_total + gcols[None, :],
+            (e + 127.0).to(tl.int32).to(tl.uint8),
+            mask=rmask[:, None] & (gcols[None, :] < sf_total),
+        )
+
+
+@triton.jit
+def _fused_metadata(
+    topk_idx,
+    count_matrix,
+    flags,
+    recv_counts,
+    expert_offsets,
+    source_offsets,
+    bucket_offsets,
+    send_counts,
+    send_dest_offsets,
+    all_bucket_offsets,
+    scatter_map,
+    route_pos,
+    bucket_routes,
+    expert_counts,
+    scratch,
+    B,
+    epoch,
+    RANK: tl.constexpr,
+    P: tl.constexpr,
+    L: tl.constexpr,
+    K: tl.constexpr,
+    FLAG_BASE: tl.constexpr,
+    SIGNAL_STRIDE_C: tl.constexpr,
+    BLOCK_SLOTS: tl.constexpr,
+):
+    E: tl.constexpr = P * L
+    EB: tl.constexpr = triton.next_power_of_2(E)
+    eb = tl.arange(0, EB)
+    num_slots = B * K
+
+    counts = tl.zeros((EB,), dtype=tl.int64)
+    for base in range(0, num_slots, BLOCK_SLOTS):
+        idx = base + tl.arange(0, BLOCK_SLOTS)
+        valid = idx < num_slots
+        experts = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int64)
+        matches = (experts[None, :] == eb[:, None]) & valid[None, :]
+        counts += tl.sum(matches.to(tl.int64), axis=1)
+    local_row = count_matrix + RANK * E
+    tl.store(local_row + eb, counts, mask=eb < E)
+
+    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    for peer in range(P):
+        if peer != RANK:
+            sh.putmem_nbi(local_row, local_row, E * 8, peer)
+            sh.quiet_lowlevel(peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
+            dl.notify(
+                flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
+                peer,
+                signal=epoch,
+                sig_op="set",
+            )
+
+    chain = tl.full((), 0, tl.int32)
+    for peer in range(P):
+        if peer != RANK:
+            token = dl.wait(
+                flags + (FLAG_BASE + peer) * SIGNAL_STRIDE_C,
+                1,
+                "sys",
+                "acquire",
+                waitValue=epoch,
+            )
+            chain = dl.consume_token(chain, token)
+    count_ptr = dl.consume_token(count_matrix, chain)
+
+    for le in range(L):
+        c_le = tl.full((), 0, tl.int64)
+        for src in range(P):
+            c = tl.load(count_ptr + (src * P + RANK) * L + le)
+            tl.store(recv_counts + src * L + le, c)
+            c_le += c
+        tl.store(expert_counts + le, c_le)
+
+    total = tl.full((), 0, tl.int64)
+    for le in range(L):
+        tl.store(expert_offsets + le, total)
+        total += tl.load(expert_counts + le)
+    tl.store(expert_offsets + L, total)
+    for le in range(L):
+        acc = tl.load(expert_offsets + le)
+        for src in range(P):
+            tl.store(source_offsets + le * P + src, acc)
+            acc += tl.load(recv_counts + src * L + le)
+
+    acc = tl.full((), 0, tl.int64)
+    for dst in range(P):
+        for le in range(L):
+            b = dst * L + le
+            c = tl.load(count_ptr + (RANK * P + dst) * L + le)
+            tl.store(send_counts + b, c)
+            tl.store(bucket_offsets + b, acc)
+            tl.store(scratch + b, acc)
+            acc += c
+
+    for src in range(P):
+        acc2 = tl.full((), 0, tl.int64)
+        for dst in range(P):
+            for le in range(L):
+                b = dst * L + le
+                c = tl.load(count_ptr + (src * P + dst) * L + le)
+                tl.store(all_bucket_offsets + src * E + b, acc2)
+                acc2 += c
+
+    for dst in range(P):
+        e_off = tl.full((), 0, tl.int64)
+        for le in range(L):
+            prefix_src = tl.full((), 0, tl.int64)
+            for src in range(P):
+                c = tl.load(count_ptr + (src * P + dst) * L + le)
+                if src < RANK:
+                    prefix_src += c
+            tl.store(send_dest_offsets + dst * L + le, e_off + prefix_src)
+            for src in range(P):
+                e_off += tl.load(count_ptr + (src * P + dst) * L + le)
+
+    for slot in range(0, num_slots):
+        route_expert = tl.load(topk_idx + slot).to(tl.int64)
+        route_dst = route_expert // L
+        route_le = route_expert - route_dst * L
+        route_bucket = route_dst * L + route_le
+        route_row = tl.load(scratch + route_bucket)
+        tl.store(scratch + route_bucket, route_row + 1)
+        tl.store(scatter_map + slot, route_row)
+        tl.store(bucket_routes + route_row, slot)
+        bucket_start = tl.load(bucket_offsets + route_bucket)
+        tl.store(route_pos + slot, route_row - bucket_start)
+
+
+@triton.jit
+def _fused_dispatch_pack(
+    x,
+    x_sf,
+    topk_weights,
+    bucket_routes,
+    packed_x,
+    packed_sf,
+    packed_w,
+    num_slots,
+    H,
+    K: tl.constexpr,
+    pid,
+    GRID: tl.constexpr,
+):
+    BM: tl.constexpr = 16
+    BH: tl.constexpr = 256
+    G: tl.constexpr = BH // 32
+    sf_total = H // 32
+    h_tiles = tl.cdiv(H, BH)
+    r_tiles = tl.cdiv(num_slots, BM)
+    total_tasks = r_tiles * h_tiles
+    r_offs = tl.arange(0, BM)
+    c_offs = tl.arange(0, BH)
+    g_offs = tl.arange(0, G)
+    for task in range(pid, total_tasks, GRID):
+        mt = task // h_tiles
+        ht = task % h_tiles
+        rows = mt * BM + r_offs
+        rmask = rows < num_slots
+        slot = tl.load(bucket_routes + rows, mask=rmask, other=0).to(tl.int64)
+        token = slot // K
+        rows64 = rows.to(tl.int64)
+        cols = ht * BH + c_offs
+        cmask = cols < H
+        mask = rmask[:, None] & cmask[None, :]
+        values = tl.load(
+            x + token[:, None] * H + cols[None, :],
+            mask=mask,
+            other=0.0,
+        )
+        tl.store(packed_x + rows64[:, None] * H + cols[None, :], values, mask=mask)
+
+        sf_cols = ht * G + g_offs
+        sf_mask = rmask[:, None] & (sf_cols[None, :] < sf_total)
+        sf_values = tl.load(
+            x_sf + token[:, None] * sf_total + sf_cols[None, :],
+            mask=sf_mask,
+            other=0,
+        )
+        tl.store(
+            packed_sf + rows64[:, None] * sf_total + sf_cols[None, :],
+            sf_values,
+            mask=sf_mask,
+        )
+        if ht == 0:
+            w = tl.load(topk_weights + slot, mask=rmask, other=0.0).to(tl.float32)
+            tl.store(packed_w + rows64, w, mask=rmask)
+
+
+@triton.jit
+def _fused_dispatch_send(
+    packed_x,
+    packed_sf,
+    packed_w,
+    recv_x,
+    recv_sf,
+    recv_w,
+    send_counts,
+    bucket_offsets,
+    send_dest_offsets,
+    flags,
+    epoch,
+    H,
+    pid,
+    GRID: tl.constexpr,
+    RANK: tl.constexpr,
+    P: tl.constexpr,
+    L: tl.constexpr,
+    FLAG_BASE: tl.constexpr,
+    SIGNAL_STRIDE_C: tl.constexpr,
+    MAX_X_ELEMS: tl.constexpr,
+    MAX_SF_ELEMS: tl.constexpr,
+    MAX_W_ELEMS: tl.constexpr,
+):
+    sf_cols = H // 32
+    BH: tl.constexpr = 256
+    BSF: tl.constexpr = 64
+    ROW_CHUNK: tl.constexpr = 16
+    recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
+    packed_x_u8 = packed_x.to(tl.pointer_type(tl.uint8))
+    for dst in range(pid, P, GRID):
+        if dst != RANK:
+            for le in range(L):
+                b = dst * L + le
+                count = tl.load(send_counts + b).to(tl.int64)
+                if count > 0:
+                    src_row = tl.load(bucket_offsets + b).to(tl.int64)
+                    dst_row = tl.load(send_dest_offsets + b).to(tl.int64)
+                    elem_x = count * H
+                    for off in range(0, elem_x, MAX_X_ELEMS):
+                        n = tl.minimum(elem_x - off, MAX_X_ELEMS)
+                        sh.putmem_nbi(
+                            recv_x_u8 + dst_row * H + off,
+                            packed_x_u8 + src_row * H + off,
+                            n.to(tl.int32),
+                            dst,
+                        )
+                    elem_sf = count * sf_cols
+                    for off in range(0, elem_sf, MAX_SF_ELEMS):
+                        n = tl.minimum(elem_sf - off, MAX_SF_ELEMS)
+                        sh.putmem_nbi(
+                            recv_sf + dst_row * sf_cols + off,
+                            packed_sf + src_row * sf_cols + off,
+                            n.to(tl.int32),
+                            dst,
+                        )
+                    for off in range(0, count, MAX_W_ELEMS):
+                        n = tl.minimum(count - off, MAX_W_ELEMS)
+                        sh.putmem_nbi(
+                            recv_w + dst_row + off,
+                            packed_w + src_row + off,
+                            (n * 4).to(tl.int32),
+                            dst,
+                        )
+            sh.quiet_lowlevel(dst, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
+            dl.notify(
+                flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
+                dst,
+                signal=epoch,
+                sig_op="set",
+            )
+        else:
+            for le in range(L):
+                b = RANK * L + le
+                count = tl.load(send_counts + b).to(tl.int32)
+                if count > 0:
+                    src_row = tl.load(bucket_offsets + b).to(tl.int64)
+                    dst_row = tl.load(send_dest_offsets + b).to(tl.int64)
+                    for r0 in range(0, count, ROW_CHUNK):
+                        rr = r0 + tl.arange(0, ROW_CHUNK)
+                        rmask = rr < count
+                        src_rows = src_row + rr.to(tl.int64)
+                        dst_rows = dst_row + rr.to(tl.int64)
+                        for c0 in range(0, H, BH):
+                            cols = c0 + tl.arange(0, BH)
+                            mask = rmask[:, None] & (cols[None, :] < H)
+                            values = tl.load(
+                                packed_x + src_rows[:, None] * H + cols[None, :],
+                                mask=mask,
+                                other=0.0,
+                            )
+                            tl.store(
+                                recv_x + dst_rows[:, None] * H + cols[None, :],
+                                values,
+                                mask=mask,
+                            )
+                        for s0 in range(0, sf_cols, BSF):
+                            scols = s0 + tl.arange(0, BSF)
+                            smask = rmask[:, None] & (scols[None, :] < sf_cols)
+                            values = tl.load(
+                                packed_sf + src_rows[:, None] * sf_cols + scols[None, :],
+                                mask=smask,
+                                other=0,
+                            )
+                            tl.store(
+                                recv_sf + dst_rows[:, None] * sf_cols + scols[None, :],
+                                values,
+                                mask=smask,
+                            )
+                    for i in range(0, count):
+                        value = tl.load(packed_w + src_row + i)
+                        tl.store(recv_w + dst_row + i, value)
+            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+
+
+@triton.jit
+def _fused_gmm1_cube(
+    x,
+    x_scale,
+    weight,
+    weight_scale,
+    gate_up,
+    expert_offsets,
+    H,
+    I_R,
+    pid,
+    GRID: tl.constexpr,
+    L: tl.constexpr,
+):
+    BM: tl.constexpr = 64
+    BN: tl.constexpr = 64
+    BK: tl.constexpr = 64
+    KG: tl.constexpr = 2
+    k_blocks = H // 32
+    k_iters = H // BK
+    n_tiles = tl.cdiv(I_R, BN)
+    offs_k = tl.arange(0, BK)
+    offs_kb = tl.arange(0, KG)
+    offs_n_base = tl.arange(0, BN)
+    task_id = tl.full((), 0, tl.int32)
+    two_i = 2 * I_R
+    for g in range(L):
+        start = tl.load(expert_offsets + g).to(tl.int32)
+        end = tl.load(expert_offsets + g + 1).to(tl.int32)
+        count_g = end - start
+        m_tiles = tl.cdiv(count_g, BM)
+        g64 = g.to(tl.int64)
+        w_g = weight + g64 * H * two_i
+        ws_g = weight_scale + g64 * two_i * k_blocks
+        for nt in range(0, n_tiles):
+            offs_n = nt * BN + offs_n_base
+            n_mask = offs_n < I_R
+            for mt in range(0, m_tiles):
+                if (task_id % GRID) == pid:
+                    offs_m = start + mt * BM + tl.arange(0, BM)
+                    m_mask = offs_m < end
+                    acc_gate = tl.zeros((BM, BN), dtype=tl.float32)
+                    acc_up = tl.zeros((BM, BN), dtype=tl.float32)
+                    for kk in range(0, k_iters):
+                        k_ofs = kk * BK
+                        kb = kk * KG + offs_kb
+                        x_tile = tl.load(
+                            x + offs_m[:, None].to(tl.int64) * H + (k_ofs + offs_k)[None, :],
+                            mask=m_mask[:, None],
+                            other=0.0,
+                        )
+                        wg_tile = tl.load(
+                            w_g + (k_ofs + offs_k)[:, None] * two_i + offs_n[None, :],
+                            mask=n_mask[None, :],
+                            other=0.0,
+                        )
+                        wu_tile = tl.load(
+                            w_g + (k_ofs + offs_k)[:, None] * two_i + (I_R + offs_n)[None, :],
+                            mask=n_mask[None, :],
+                            other=0.0,
+                        )
+                        xs_tile = tl.load(
+                            x_scale + offs_m[:, None].to(tl.int64) * k_blocks + kb[None, :],
+                            mask=m_mask[:, None],
+                            other=0,
+                        )
+                        wsg_tile = tl.load(
+                            ws_g + offs_n[:, None] * k_blocks + kb[None, :],
+                            mask=n_mask[:, None],
+                            other=0,
+                        )
+                        wsu_tile = tl.load(
+                            ws_g + (I_R + offs_n)[:, None] * k_blocks + kb[None, :],
+                            mask=n_mask[:, None],
+                            other=0,
+                        )
+                        acc_gate = tl.dot_scaled(
+                            x_tile, xs_tile, "e4m3", wg_tile, wsg_tile, "e4m3", acc=acc_gate
+                        )
+                        acc_up = tl.dot_scaled(
+                            x_tile, xs_tile, "e4m3", wu_tile, wsu_tile, "e4m3", acc=acc_up
+                        )
+                    gate_bf = acc_gate.to(tl.bfloat16)
+                    up_bf = acc_up.to(tl.bfloat16)
+                    rows64 = offs_m[:, None].to(tl.int64)
+                    col_mask = m_mask[:, None] & n_mask[None, :]
+                    tl.store(
+                        gate_up + rows64 * two_i + offs_n[None, :],
+                        gate_bf,
+                        mask=col_mask,
+                    )
+                    tl.store(
+                        gate_up + rows64 * two_i + (I_R + offs_n)[None, :],
+                        up_bf,
+                        mask=col_mask,
+                    )
+                task_id += 1
+
+
+@triton.jit
+def _fused_gmm1_epilogue(
+    gate_up,
+    act_fp8,
+    act_sf,
+    recv_w,
+    expert_offsets,
+    limit,
+    I_R,
+    pid,
+    GRID: tl.constexpr,
+    L: tl.constexpr,
+    TOPK_WEIGHTS_TYPE,
+):
+    BM: tl.constexpr = 32
+    BN: tl.constexpr = 64
+    NG: tl.constexpr = BN // 32
+    total_rows = tl.load(expert_offsets + L).to(tl.int32)
+    two_i = 2 * I_R
+    i_blocks = I_R // 32
+    n_tiles = tl.cdiv(I_R, BN)
+    m_tiles = tl.cdiv(total_rows, BM)
+    total_tasks = m_tiles * n_tiles
+    r_offs = tl.arange(0, BM)
+    c_offs = tl.arange(0, BN)
+    g_offs = tl.arange(0, NG)
+    for task in range(pid, total_tasks, GRID):
+        mt = task // n_tiles
+        nt = task % n_tiles
+        rows = mt * BM + r_offs
+        rmask = rows < total_rows
+        cols = nt * BN + c_offs
+        cmask = cols < I_R
+        rows64 = rows.to(tl.int64)
+        gate = tl.load(
+            gate_up + rows64[:, None] * two_i + cols[None, :],
+            mask=rmask[:, None] & cmask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        up = tl.load(
+            gate_up + rows64[:, None] * two_i + (I_R + cols)[None, :],
+            mask=rmask[:, None] & cmask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        gate = tl.minimum(gate, limit)
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+        neg_gate = tl.minimum(tl.maximum(-gate, -80.0), 80.0)
+        s = gate / (1.0 + tl.exp(neg_gate)) * up
+        if TOPK_WEIGHTS_TYPE == 1:
+            route = tl.load(recv_w + rows64, mask=rmask, other=0.0).to(tl.float32)
+            s = s * route[:, None]
+        s = tl.where(cmask[None, :], s, 0.0)
+        s = s.to(tl.bfloat16).to(tl.float32)
+        groups = s.reshape(BM, NG, 32)
+        amax = tl.max(tl.abs(groups), axis=2)
+        e = tl.where(amax > 0.0, tl.floor(tl.log2(amax)) - 8.0, -127.0)
+        e = tl.maximum(e, -127.0)
+        q = groups * tl.exp2(-e)[:, :, None]
+        q = tl.minimum(tl.maximum(q, -448.0), 448.0)
+        tl.store(
+            act_fp8 + rows64[:, None] * I_R + cols[None, :],
+            q.reshape(BM, BN).to(act_fp8.dtype.element_ty),
+            mask=rmask[:, None] & cmask[None, :],
+        )
+        gcols = nt * NG + g_offs
+        tl.store(
+            act_sf + rows64[:, None] * i_blocks + gcols[None, :],
+            (e + 127.0).to(tl.int32).to(tl.uint8),
+            mask=rmask[:, None] & (gcols[None, :] < i_blocks),
+        )
+
+
+@triton.jit
+def _fused_gmm2_cube(
+    act,
+    act_sf,
+    weight,
+    weight_scale,
+    gmm2_out,
+    expert_offsets,
+    H,
+    I_R,
+    pid,
+    GRID: tl.constexpr,
+    L: tl.constexpr,
+):
+    BM: tl.constexpr = 64
+    BN: tl.constexpr = 64
+    BK: tl.constexpr = 64
+    KG: tl.constexpr = 2
+    i_blocks = I_R // 32
+    k_iters = I_R // BK
+    n_tiles = tl.cdiv(H, BN)
+    offs_k = tl.arange(0, BK)
+    offs_kb = tl.arange(0, KG)
+    offs_n_base = tl.arange(0, BN)
+    task_id = tl.full((), 0, tl.int32)
+    for g in range(L):
+        start = tl.load(expert_offsets + g).to(tl.int32)
+        end = tl.load(expert_offsets + g + 1).to(tl.int32)
+        count_g = end - start
+        m_tiles = tl.cdiv(count_g, BM)
+        g64 = g.to(tl.int64)
+        w_g = weight + g64 * I_R * H
+        ws_g = weight_scale + g64 * H * i_blocks
+        for nt in range(0, n_tiles):
+            offs_n = nt * BN + offs_n_base
+            n_mask = offs_n < H
+            for mt in range(0, m_tiles):
+                if (task_id % GRID) == pid:
+                    offs_m = start + mt * BM + tl.arange(0, BM)
+                    m_mask = offs_m < end
+                    acc = tl.zeros((BM, BN), dtype=tl.float32)
+                    for kk in range(0, k_iters):
+                        k_ofs = kk * BK
+                        kb = kk * KG + offs_kb
+                        a_tile = tl.load(
+                            act + offs_m[:, None].to(tl.int64) * I_R + (k_ofs + offs_k)[None, :],
+                            mask=m_mask[:, None],
+                            other=0.0,
+                        )
+                        asf_tile = tl.load(
+                            act_sf + offs_m[:, None].to(tl.int64) * i_blocks + kb[None, :],
+                            mask=m_mask[:, None],
+                            other=0,
+                        )
+                        w_tile = tl.load(
+                            w_g + (k_ofs + offs_k)[:, None] * H + offs_n[None, :],
+                            mask=n_mask[None, :],
+                            other=0.0,
+                        )
+                        ws_tile = tl.load(
+                            ws_g + offs_n[:, None] * i_blocks + kb[None, :],
+                            mask=n_mask[:, None],
+                            other=0,
+                        )
+                        acc = tl.dot_scaled(
+                            a_tile, asf_tile, "e4m3",
+                            w_tile, ws_tile, "e4m3", acc=acc,
+                        )
+                    tl.store(
+                        gmm2_out + offs_m[:, None].to(tl.int64) * H + offs_n[None, :],
+                        acc.to(gmm2_out.dtype.element_ty),
+                        mask=m_mask[:, None] & n_mask[None, :],
+                    )
+                task_id += 1
+
+
+@triton.jit
+def _fused_shared_gmm1_cube(
+    x,
+    x_scale,
+    weight,
+    weight_scale,
+    shared_gate_up,
+    B,
+    H,
+    I_S,
+    S,
+    pid,
+    GRID: tl.constexpr,
+):
+    BM: tl.constexpr = 32
+    BN: tl.constexpr = 64
+    BK: tl.constexpr = 64
+    KG: tl.constexpr = 2
+    k_blocks = H // 32
+    k_iters = H // BK
+    n_tiles = tl.cdiv(I_S, BN)
+    m_tiles = tl.cdiv(B, BM)
+    offs_k = tl.arange(0, BK)
+    offs_kb = tl.arange(0, KG)
+    offs_n_base = tl.arange(0, BN)
+    row_offs = tl.arange(0, BM)
+    task_id = tl.full((), 0, tl.int32)
+    two_i = 2 * I_S
+    for s in range(S):
+        s64 = s.to(tl.int64)
+        w_s = weight + s64 * H * two_i
+        ws_s = weight_scale + s64 * two_i * k_blocks
+        for nt in range(0, n_tiles):
+            offs_n = nt * BN + offs_n_base
+            n_mask = offs_n < I_S
+            for mt in range(0, m_tiles):
+                if (task_id % GRID) == pid:
+                    offs_m = mt * BM + row_offs
+                    m_mask = offs_m < B
+                    acc_gate = tl.zeros((BM, BN), dtype=tl.float32)
+                    acc_up = tl.zeros((BM, BN), dtype=tl.float32)
+                    for kk in range(0, k_iters):
+                        k_ofs = kk * BK
+                        kb = kk * KG + offs_kb
+                        x_tile = tl.load(
+                            x + offs_m[:, None].to(tl.int64) * H + (k_ofs + offs_k)[None, :],
+                            mask=m_mask[:, None],
+                            other=0.0,
+                        )
+                        wg_tile = tl.load(
+                            w_s + (k_ofs + offs_k)[:, None] * two_i + offs_n[None, :],
+                            mask=n_mask[None, :],
+                            other=0.0,
+                        )
+                        wu_tile = tl.load(
+                            w_s + (k_ofs + offs_k)[:, None] * two_i + (I_S + offs_n)[None, :],
+                            mask=n_mask[None, :],
+                            other=0.0,
+                        )
+                        xs_tile = tl.load(
+                            x_scale + offs_m[:, None].to(tl.int64) * k_blocks + kb[None, :],
+                            mask=m_mask[:, None],
+                            other=0,
+                        )
+                        wsg_tile = tl.load(
+                            ws_s + offs_n[:, None] * k_blocks + kb[None, :],
+                            mask=n_mask[:, None],
+                            other=0,
+                        )
+                        wsu_tile = tl.load(
+                            ws_s + (I_S + offs_n)[:, None] * k_blocks + kb[None, :],
+                            mask=n_mask[:, None],
+                            other=0,
+                        )
+                        acc_gate = tl.dot_scaled(
+                            x_tile, xs_tile, "e4m3", wg_tile, wsg_tile, "e4m3", acc=acc_gate
+                        )
+                        acc_up = tl.dot_scaled(
+                            x_tile, xs_tile, "e4m3", wu_tile, wsu_tile, "e4m3", acc=acc_up
+                        )
+                    rows64 = (s64 * B + offs_m[:, None]).to(tl.int64)
+                    col_mask = m_mask[:, None] & n_mask[None, :]
+                    tl.store(
+                        shared_gate_up + rows64 * two_i + offs_n[None, :],
+                        acc_gate.to(tl.bfloat16),
+                        mask=col_mask,
+                    )
+                    tl.store(
+                        shared_gate_up + rows64 * two_i + (I_S + offs_n)[None, :],
+                        acc_up.to(tl.bfloat16),
+                        mask=col_mask,
+                    )
+                task_id += 1
+
+
+@triton.jit
+def _fused_shared_epilogue(
+    shared_gate_up,
+    shared_act_fp8,
+    shared_act_sf,
+    limit,
+    B,
+    I_S,
+    S,
+    pid,
+    GRID: tl.constexpr,
+):
+    BM: tl.constexpr = 32
+    BN: tl.constexpr = 64
+    NG: tl.constexpr = BN // 32
+    two_i = 2 * I_S
+    pad_blocks = ((I_S + 63) // 64) * 2
+    pad_k = pad_blocks * 32
+    n_tiles = tl.cdiv(I_S, BN)
+    m_tiles = tl.cdiv(B, BM)
+    tiles_per_s = m_tiles * n_tiles
+    total_tasks = S * tiles_per_s
+    r_offs = tl.arange(0, BM)
+    c_offs = tl.arange(0, BN)
+    g_offs = tl.arange(0, NG)
+    for task in range(pid, total_tasks, GRID):
+        s = task // tiles_per_s
+        rem = task % tiles_per_s
+        mt = rem // n_tiles
+        nt = rem % n_tiles
+        rows = mt * BM + r_offs
+        rmask = rows < B
+        cols = nt * BN + c_offs
+        cmask = cols < I_S
+        s64 = s.to(tl.int64)
+        rows64 = (s64 * B + rows.to(tl.int64))
+        gate = tl.load(
+            shared_gate_up + rows64[:, None] * two_i + cols[None, :],
+            mask=rmask[:, None] & cmask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        up = tl.load(
+            shared_gate_up + rows64[:, None] * two_i + (I_S + cols)[None, :],
+            mask=rmask[:, None] & cmask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        gate = tl.minimum(gate, limit)
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+        neg_gate = tl.minimum(tl.maximum(-gate, -80.0), 80.0)
+        a = gate / (1.0 + tl.exp(neg_gate)) * up
+        a = tl.where(cmask[None, :], a, 0.0)
+        a = a.to(tl.bfloat16).to(tl.float32)
+        groups = a.reshape(BM, NG, 32)
+        amax = tl.max(tl.abs(groups), axis=2)
+        e = tl.where(amax > 0.0, tl.floor(tl.log2(amax)) - 8.0, -127.0)
+        e = tl.maximum(e, -127.0)
+        q = groups * tl.exp2(-e)[:, :, None]
+        q = tl.minimum(tl.maximum(q, -448.0), 448.0)
+        tl.store(
+            shared_act_fp8 + rows64[:, None] * pad_k + cols[None, :],
+            q.reshape(BM, BN).to(shared_act_fp8.dtype.element_ty),
+            mask=rmask[:, None],
+        )
+        gcols = nt * NG + g_offs
+        tl.store(
+            shared_act_sf + rows64[:, None] * pad_blocks + gcols[None, :],
+            (e + 127.0).to(tl.int32).to(tl.uint8),
+            mask=rmask[:, None] & (gcols[None, :] < pad_blocks),
+        )
+
+
+@triton.jit
+def _fused_shared_gmm2_cube(
+    act,
+    act_sf,
+    weight,
+    weight_scale,
+    shared_out,
+    B,
+    H,
+    I_S,
+    S,
+    pid,
+    GRID: tl.constexpr,
+):
+    BM: tl.constexpr = 32
+    BN: tl.constexpr = 64
+    BK: tl.constexpr = 64
+    KG: tl.constexpr = 2
+    pad_blocks = ((I_S + 63) // 64) * 2
+    pad_k = pad_blocks * 32
+    k_iters = pad_blocks // 2
+    n_tiles = tl.cdiv(H, BN)
+    m_tiles = tl.cdiv(B, BM)
+    tiles_per_s = m_tiles * n_tiles
+    total_tasks = S * tiles_per_s
+    offs_k = tl.arange(0, BK)
+    offs_kb = tl.arange(0, KG)
+    offs_n_base = tl.arange(0, BN)
+    row_offs = tl.arange(0, BM)
+    for task in range(pid, total_tasks, GRID):
+        s = task // tiles_per_s
+        rem = task % tiles_per_s
+        mt = rem // n_tiles
+        nt = rem % n_tiles
+        s64 = s.to(tl.int64)
+        offs_m = mt * BM + row_offs
+        m_mask = offs_m < B
+        offs_n = nt * BN + offs_n_base
+        n_mask = offs_n < H
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        w_s = weight + s64 * pad_k * H
+        ws_s = weight_scale + s64 * H * pad_blocks
+        for kk in range(0, k_iters):
+            k_ofs = kk * BK
+            kb = kk * KG + offs_kb
+            rows64 = (s64 * B + offs_m.to(tl.int64))
+            a_tile = tl.load(
+                act + rows64[:, None] * pad_k + (k_ofs + offs_k)[None, :],
+                mask=m_mask[:, None],
+                other=0.0,
+            )
+            asf_tile = tl.load(
+                act_sf + rows64[:, None] * pad_blocks + kb[None, :],
+                mask=m_mask[:, None],
+                other=0,
+            )
+            w_tile = tl.load(
+                w_s + (k_ofs + offs_k)[:, None] * H + offs_n[None, :],
+                mask=n_mask[None, :],
+                other=0.0,
+            )
+            ws_tile = tl.load(
+                ws_s + offs_n[:, None] * pad_blocks + kb[None, :],
+                mask=n_mask[:, None],
+                other=0,
+            )
+            acc = tl.dot_scaled(
+                a_tile, asf_tile, "e4m3",
+                w_tile, ws_tile, "e4m3", acc=acc,
+            )
+        out_rows = (s64 * B + offs_m[:, None].to(tl.int64))
+        tl.store(
+            shared_out + out_rows * H + offs_n[None, :],
+            acc.to(shared_out.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+
+@triton.jit
+def _fused_combine_send(
+    gmm2_out,
+    returned,
+    recv_counts,
+    source_offsets,
+    all_bucket_offsets,
+    flags,
+    epoch,
+    H,
+    pid,
+    GRID: tl.constexpr,
+    RANK: tl.constexpr,
+    P: tl.constexpr,
+    L: tl.constexpr,
+    FLAG_BASE: tl.constexpr,
+    SIGNAL_STRIDE_C: tl.constexpr,
+    MAX_ELEMS: tl.constexpr,
+):
+    ROW_CHUNK: tl.constexpr = 16
+    BH: tl.constexpr = 256
+    for src in range(pid, P, GRID):
+        if src != RANK:
+            for le in range(L):
+                count = tl.load(recv_counts + src * L + le).to(tl.int64)
+                if count > 0:
+                    src_row = tl.load(source_offsets + le * P + src).to(tl.int64)
+                    dst_row = tl.load(
+                        all_bucket_offsets + src * (P * L) + RANK * L + le
+                    ).to(tl.int64)
+                    total = count * H
+                    for off in range(0, total, MAX_ELEMS):
+                        n = tl.minimum(total - off, MAX_ELEMS)
+                        sh.putmem_nbi(
+                            returned + dst_row * H + off,
+                            gmm2_out + src_row * H + off,
+                            (n * 2).to(tl.int32),
+                            src,
+                        )
+            sh.quiet_lowlevel(src, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
+            dl.notify(
+                flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
+                src,
+                signal=epoch,
+                sig_op="set",
+            )
+        else:
+            for le in range(L):
+                count = tl.load(recv_counts + RANK * L + le).to(tl.int32)
+                if count > 0:
+                    src_row = tl.load(source_offsets + le * P + RANK).to(tl.int64)
+                    dst_row = tl.load(
+                        all_bucket_offsets + RANK * (P * L) + RANK * L + le
+                    ).to(tl.int64)
+                    for r0 in range(0, count, ROW_CHUNK):
+                        rr = r0 + tl.arange(0, ROW_CHUNK)
+                        rmask = rr < count
+                        src_rows = src_row + rr.to(tl.int64)
+                        dst_rows = dst_row + rr.to(tl.int64)
+                        for c0 in range(0, H, BH):
+                            cols = c0 + tl.arange(0, BH)
+                            mask = rmask[:, None] & (cols[None, :] < H)
+                            values = tl.load(
+                                gmm2_out + src_rows[:, None] * H + cols[None, :],
+                                mask=mask,
+                                other=0.0,
+                            )
+                            tl.store(
+                                returned + dst_rows[:, None] * H + cols[None, :],
+                                values,
+                                mask=mask,
+                            )
+            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+
+
+@triton.jit
+def _fused_finalize(
+    returned,
+    scatter_map,
+    topk_weights,
+    shared_out,
+    out_y,
+    counts,
+    stats,
+    flags,
+    B,
+    H,
+    epoch,
+    limit,
+    pid,
+    GRID: tl.constexpr,
+    RANK: tl.constexpr,
+    P: tl.constexpr,
+    L: tl.constexpr,
+    K: tl.constexpr,
+    S,
+    TOPK_WEIGHTS_TYPE,
+    ADD_STATS,
+    FLAG_BASE: tl.constexpr,
+    SIGNAL_STRIDE_C: tl.constexpr,
+):
+    chain = tl.full((), 0, tl.int32)
+    for peer in range(P):
+        if peer != RANK:
+            token = dl.wait(
+                flags + (FLAG_BASE + peer) * SIGNAL_STRIDE_C,
+                1,
+                "sys",
+                "acquire",
+                waitValue=epoch,
+            )
+            chain = dl.consume_token(chain, token)
+    ret = dl.consume_token(returned, chain)
+
+    if (pid == 0) & (ADD_STATS != 0):
+        for i in range(L):
+            current = tl.load(stats + i)
+            delta = tl.load(counts + i).to(tl.int32)
+            tl.store(stats + i, current + delta)
+
+    BH: tl.constexpr = 1024
+    h_tiles = tl.cdiv(H, BH)
+    total_tasks = B * h_tiles
+    h_offs = tl.arange(0, BH)
+    for task in range(pid, total_tasks, GRID):
+        b = task // h_tiles
+        ht = task % h_tiles
+        cols = ht * BH + h_offs
+        h_mask = cols < H
+        b64 = b.to(tl.int64)
+        acc = tl.zeros((BH,), dtype=tl.float32)
+        for k in range(0, K):
+            row = tl.load(scatter_map + b64 * K + k).to(tl.int64)
+            val = tl.load(
+                ret + row * H + cols,
+                mask=h_mask,
+                other=0.0,
+            ).to(tl.float32)
+            if TOPK_WEIGHTS_TYPE == 0:
+                weight = tl.load(topk_weights + b64 * K + k).to(tl.float32)
+                val = val * weight
+            acc += val
+        for s in range(0, S):
+            s64 = s.to(tl.int64)
+            acc += tl.load(
+                shared_out + (s64 * B + b64) * H + cols,
+                mask=h_mask,
+                other=0.0,
+            ).to(tl.float32)
+        tl.store(
+            out_y + b64 * H + cols,
+            acc.to(out_y.dtype.element_ty),
+            mask=h_mask,
+        )
+
+
+@triton.jit(do_not_specialize=[
+    "B", "H", "I_R", "I_S", "S", "epoch", "limit",
+    "TOPK_WEIGHTS_TYPE", "ADD_STATS",
+])
+def _fused_megamoe_kernel(
+    # inputs / outputs
+    x_in,
+    x_sf_in,
+    topk_idx,
+    topk_weights,
+    out_y,
+    stats,
+    # symmetric buffer
+    count_matrix,
+    recv_x,
+    recv_sf,
+    recv_w,
+    returned,
+    flags,
+    # prepared routed weights
+    w1_data,
+    w1_scale,
+    w2_data,
+    w2_scale,
+    # prepared shared weights (dummy when S == 0)
+    sw1_data,
+    sw1_scale,
+    sw2_data,
+    sw2_scale,
+    # local workspaces
+    packed_x,
+    packed_sf,
+    packed_w,
+    x_fp8_ws,
+    x_sf_ws,
+    gate_up,
+    act_fp8,
+    act_sf,
+    gmm2_out,
+    shared_gate_up,
+    shared_act_fp8,
+    shared_act_sf,
+    shared_out,
+    # metadata tables
+    recv_counts,
+    expert_offsets,
+    source_offsets,
+    bucket_offsets,
+    send_counts,
+    send_dest_offsets,
+    all_bucket_offsets,
+    scatter_map,
+    route_pos,
+    bucket_routes,
+    expert_counts,
+    scratch,
+    # runtime scalars
+    B,
+    H,
+    I_R,
+    I_S,
+    S,
+    epoch,
+    limit,
+    TOPK_WEIGHTS_TYPE,
+    ADD_STATS,
+    # constexpr geometry
+    RANK: tl.constexpr,
+    P: tl.constexpr,
+    L: tl.constexpr,
+    K: tl.constexpr,
+    BF16_INPUT: tl.constexpr,
+    GRID: tl.constexpr,
+    BLOCK_SLOTS: tl.constexpr,
+    FLAG_META: tl.constexpr,
+    FLAG_DISPATCH: tl.constexpr,
+    FLAG_COMBINE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    STRIDE: tl.constexpr = 16
+
+    # Phase 0: optional BF16 -> MXFP8 input quantization.
+    with ext.scope(core_mode="vector"):
+        if ext.sub_vec_id() == 0:
+            if BF16_INPUT:
+                _fused_input_quant(
+                    x_in, x_fp8_ws, x_sf_ws, B, H, pid, GRID, QBM=8
+                )
+    ext.sync_block_all("all", 0)
+
+    if BF16_INPUT:
+        x_rows = x_fp8_ws
+        x_sfs = x_sf_ws
+    else:
+        x_rows = x_in
+        x_sfs = x_sf_in
+
+    # Phase 1: count exchange + routing metadata tables.
+    with ext.scope(core_mode="vector"):
+        if ext.sub_vec_id() == 0:
+            if pid == 0:
+                _fused_metadata(
+                    topk_idx, count_matrix, flags,
+                    recv_counts, expert_offsets, source_offsets,
+                    bucket_offsets, send_counts, send_dest_offsets,
+                    all_bucket_offsets, scatter_map, route_pos,
+                    bucket_routes, expert_counts, scratch,
+                    B, epoch, RANK, P, L, K,
+                    FLAG_META, STRIDE, BLOCK_SLOTS,
+                )
+    ext.sync_block_all("all", 1)
+
+    # Phase 2: pack source rows into (dst, local_expert) buckets.
+    with ext.scope(core_mode="vector"):
+        if ext.sub_vec_id() == 0:
+            _fused_dispatch_pack(
+                x_rows, x_sfs, topk_weights, bucket_routes,
+                packed_x, packed_sf, packed_w,
+                B * K, H, K, pid, GRID,
+            )
+    ext.sync_block_all("all", 2)
+
+    # Phase 3: UDMA / local MTE dispatch.
+    with ext.scope(core_mode="vector"):
+        if ext.sub_vec_id() == 0:
+            _fused_dispatch_send(
+                packed_x, packed_sf, packed_w,
+                recv_x, recv_sf, recv_w,
+                send_counts, bucket_offsets, send_dest_offsets,
+                flags, epoch, H, pid, GRID, RANK, P, L,
+                FLAG_DISPATCH, STRIDE,
+                256 * 1024 * 1024, 256 * 1024 * 1024, 64 * 1024 * 1024,
+            )
+    ext.sync_block_all("all", 3)
+
+    # Phase 4: routed GMM1 (gate/up) on Cube; acquire dispatched receive rows.
+    with ext.scope(core_mode="cube"):
+        chain4 = tl.full((), 0, tl.int32)
+        for peer in range(P):
+            if peer != RANK:
+                token4 = dl.wait(
+                    flags + (FLAG_DISPATCH + peer) * STRIDE,
+                    1, "sys", "acquire", waitValue=epoch,
+                )
+                chain4 = dl.consume_token(chain4, token4)
+        recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
+        xp_u8 = dl.consume_token(recv_x_u8, chain4)
+        xp = xp_u8.to(tl.pointer_type(tl.float8e4nv))
+        sxp = dl.consume_token(recv_sf, chain4)
+        _fused_gmm1_cube(
+            xp, sxp, w1_data, w1_scale, gate_up, expert_offsets,
+            H, I_R, pid, GRID, L,
+        )
+    ext.sync_block_all("all", 4)
+
+    # Phase 5: routed SwiGLU + BF16 round + MXFP8 quant.
+    with ext.scope(core_mode="vector"):
+        if ext.sub_vec_id() == 0:
+            if TOPK_WEIGHTS_TYPE == 1:
+                chain5 = tl.full((), 0, tl.int32)
+                for peer in range(P):
+                    if peer != RANK:
+                        token5 = dl.wait(
+                            flags + (FLAG_DISPATCH + peer) * STRIDE,
+                            1, "sys", "acquire", waitValue=epoch,
+                        )
+                        chain5 = dl.consume_token(chain5, token5)
+                rw5 = dl.consume_token(recv_w, chain5)
+            else:
+                rw5 = recv_w
+            _fused_gmm1_epilogue(
+                gate_up, act_fp8, act_sf, rw5, expert_offsets,
+                limit, I_R, pid, GRID, L, TOPK_WEIGHTS_TYPE,
+            )
+    ext.sync_block_all("all", 5)
+
+    # Phase 6: routed GMM2 -> BF16 gmm2_out.
+    with ext.scope(core_mode="cube"):
+        _fused_gmm2_cube(
+            act_fp8, act_sf, w2_data, w2_scale, gmm2_out,
+            expert_offsets, H, I_R, pid, GRID, L,
+        )
+    ext.sync_block_all("all", 6)
+
+    # Phase 7: shared dense GMM1 (gate/up) on Cube.
+    with ext.scope(core_mode="cube"):
+        _fused_shared_gmm1_cube(
+            x_rows, x_sfs, sw1_data, sw1_scale, shared_gate_up,
+            B, H, I_S, S, pid, GRID,
+        )
+    ext.sync_block_all("all", 7)
+
+    # Phase 8: shared SwiGLU + BF16 round + MXFP8 quant.
+    with ext.scope(core_mode="vector"):
+        if ext.sub_vec_id() == 0:
+            _fused_shared_epilogue(
+                shared_gate_up, shared_act_fp8, shared_act_sf,
+                limit, B, I_S, S, pid, GRID,
+            )
+    ext.sync_block_all("all", 8)
+
+    # Phase 9: shared dense GMM2 -> per-expert BF16 shared_out.
+    with ext.scope(core_mode="cube"):
+        _fused_shared_gmm2_cube(
+            shared_act_fp8, shared_act_sf, sw2_data, sw2_scale,
+            shared_out, B, H, I_S, S, pid, GRID,
+        )
+    ext.sync_block_all("all", 9)
+
+    # Phase 10: combine GMM2 rows back to each source's returned buffer.
+    with ext.scope(core_mode="vector"):
+        if ext.sub_vec_id() == 0:
+            _fused_combine_send(
+                gmm2_out, returned, recv_counts, source_offsets,
+                all_bucket_offsets, flags, epoch, H, pid, GRID,
+                RANK, P, L, FLAG_COMBINE, STRIDE, 128 * 1024 * 1024,
+            )
+    ext.sync_block_all("all", 10)
+
+    # Phase 11: acquire returned rows + shared experts + stats -> BF16 y.
+    with ext.scope(core_mode="vector"):
+        if ext.sub_vec_id() == 0:
+            _fused_finalize(
+                returned, scatter_map, topk_weights, shared_out,
+                out_y, expert_counts, stats, flags,
+                B, H, epoch, limit, pid, GRID, RANK, P, L, K, S,
+                TOPK_WEIGHTS_TYPE, ADD_STATS, FLAG_COMBINE, STRIDE,
+            )
+    ext.sync_block_all("all", 11)
+
+
+class FusedMegaMoEPlan:
+    """Single-launch distributed W8A8 MegaMoE plan (M2.5 debug target).
+
+    The complete forward (input quant, count exchange, dispatch, routed GMM1 +
+    SwiGLU + MX quant, routed GMM2, shared GMM1/GMM2, combine, finalize, stats)
+    is launched as one mixed Cube/Vector Triton kernel.  Host code only
+    validates shapes and launches; no device reads or helper kernels occur in
+    ``forward``.
+    """
+
+    def __init__(
+        self,
+        cfg,
+        weights,
+        *,
+        buffer,
+        activation_clamp=_UNSET,
+    ):
+        import torch
+
+        self.cfg = cfg
+        self.weights = weights
+        self.buffer = buffer
+        buffer.check_geometry(cfg)
+        if weights is None or not getattr(weights, "has_routed", False):
+            raise ValueError("FusedMegaMoEPlan requires prepared routed weights")
+        if int(weights.num_routed) != int(cfg.L):
+            raise ValueError("configuration L differs from prepared routed weights")
+        if int(weights.w1_data.shape[1]) != int(cfg.H):
+            raise ValueError("configuration H differs from prepared routed weights")
+        if int(weights.w2_data.shape[2]) != int(cfg.H):
+            raise ValueError("configuration H differs from prepared routed weights")
+        if int(weights.w1_data.shape[2]) // 2 != int(cfg.I):
+            raise ValueError("configuration I differs from prepared routed weights")
+        if int(cfg.S) > 0:
+            if not getattr(weights, "has_shared", False):
+                raise ValueError("configuration S>0 requires prepared shared weights")
+            if int(weights.num_shared) != int(cfg.S):
+                raise ValueError("configuration S differs from prepared shared weights")
+            if int(weights.shared_intermediate) != int(cfg.shared_intermediate):
+                raise ValueError(
+                    "configuration shared_intermediate differs from prepared shared weights"
+                )
+            if int(cfg.shared_intermediate) % 32:
+                raise ValueError("shared_intermediate must be divisible by 32")
+        cfg.validate_shared_batch(int(cfg.B_cap))
+        self.activation_clamp = (
+            cfg.activation_clamp if activation_clamp is _UNSET else activation_clamp
+        )
+        # Validate clamp eagerly (host only).
+        self._clamp_limit = float(normalize_clamp(self.activation_clamp))
+
+        device = buffer.device
+        self.device = device
+        self._meta = MetadataModule(cfg, buffer)
+        self.recv_counts = self._meta.recv_counts
+        self.expert_offsets = self._meta.expert_offsets
+        self.source_offsets = self._meta.source_offsets
+        self.bucket_offsets = self._meta.bucket_offsets
+        self.send_counts = self._meta.send_counts
+        self.send_dest_offsets = self._meta.send_dest_offsets
+        self.all_bucket_offsets = self._meta.all_bucket_offsets
+        self.scatter_map = self._meta.scatter_map
+        self.route_pos = self._meta.route_pos
+        self.bucket_routes = self._meta.bucket_routes
+        self.expert_counts = self._meta.expert_counts
+        self._scratch = self._meta._scratch
+
+        max_slots = int(cfg.B_cap) * int(cfg.K)
+        max_rows = int(buffer.max_recv_rows)
+        hidden = int(cfg.H)
+        inter = int(cfg.I)
+        inter_s = int(cfg.shared_intermediate)
+        s_cap = max(int(cfg.S), 1)
+
+        def empty(shape, dtype):
+            return torch.empty(shape, dtype=dtype, device=device)
+
+        self.packed_x = empty((max_slots, hidden), torch.float8_e4m3fn)
+        self.packed_sf = empty((max_slots, hidden // 32), torch.uint8)
+        self.packed_w = empty((max_slots,), torch.float32)
+        self.x_fp8_ws = empty((int(cfg.B_cap), hidden), torch.float8_e4m3fn)
+        self.x_sf_ws = empty((int(cfg.B_cap), hidden // 32), torch.uint8)
+        self.gate_up = empty((max_rows, 2 * inter), torch.bfloat16)
+        self.act_fp8 = empty((max_rows, inter), torch.float8_e4m3fn)
+        self.act_sf = empty((max_rows, inter // 32), torch.uint8)
+        self.gmm2_out = empty((max_rows, hidden), torch.bfloat16)
+        self.shared_gate_up = empty((s_cap, int(cfg.B_cap), 2 * inter_s), torch.bfloat16)
+        inter_s_pad = ((inter_s + 63) // 64) * 64
+        self.shared_act_fp8 = empty(
+            (s_cap, int(cfg.B_cap), inter_s_pad), torch.float8_e4m3fn
+        )
+        self.shared_act_sf = empty(
+            (s_cap, int(cfg.B_cap), inter_s_pad // 32), torch.uint8
+        )
+        self.shared_out = empty((s_cap, int(cfg.B_cap), hidden), torch.bfloat16)
+        self._dummy_i32 = empty((max(int(cfg.L), 1),), torch.int32)
+        self._dummy_fp8 = empty((1,), torch.float8_e4m3fn)
+        self._dummy_u8 = empty((1,), torch.uint8)
+        if int(cfg.S) > 0:
+            self._sw1_data = weights.shared_w1_data
+            self._sw1_scale = weights.shared_w1_scale
+            if inter_s_pad == inter_s:
+                self._sw2_data = weights.shared_w2_data
+                self._sw2_scale = weights.shared_w2_scale
+            else:
+                # dot_scaled cannot lower a masked K-tail on this compiler;
+                # pad the shared GMM2 K axis to a multiple of 64 once here
+                # (prepared-weight setup, outside the forward launch).
+                pad_w2 = torch.zeros(
+                    (int(cfg.S), inter_s_pad, hidden),
+                    dtype=torch.float8_e4m3fn,
+                    device=device,
+                )
+                pad_w2[:, :inter_s, :].copy_(weights.shared_w2_data)
+                pad_w2_scale = torch.zeros(
+                    (int(cfg.S), hidden, inter_s_pad // 32),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                pad_w2_scale[:, :, : inter_s // 32].copy_(weights.shared_w2_scale)
+                self._sw2_data = pad_w2
+                self._sw2_scale = pad_w2_scale
+        else:
+            self._sw1_data = self._dummy_fp8
+            self._sw1_scale = self._dummy_u8
+            self._sw2_data = self._dummy_fp8
+            self._sw2_scale = self._dummy_u8
+
+        # Use the actual target Cube core count; the kernel grid covers all cores.
+        try:
+            self._grid = max(1, int(triton.runtime.driver.active.utils.get_aicore_num()))
+        except Exception:
+            self._grid = 32
+
+        e = int(cfg.P) * int(cfg.L)
+        eb = triton.next_power_of_2(e)
+        max_block = max(16, min(128, 16384 // max(eb, 1)))
+        block_slots = min(
+            max_block & -max_block,
+            triton.next_power_of_2(max(max_slots, 1)),
+        )
+        self._block_slots = max(block_slots, 16)
+        self._flag_meta = STAGE_METADATA * int(cfg.P)
+        self._flag_dispatch = STAGE_DISPATCH * int(cfg.P)
+        self._flag_combine = STAGE_COMBINE * int(cfg.P)
+
+    def _validate_forward_inputs(
+        self,
+        x,
+        x_sf,
+        out,
+        topk_idx,
+        topk_weights,
+        cumulative_stats,
+    ):
+        import torch
+
+        cfg = self.cfg
+        buffer = self.buffer
+        if topk_idx is None or topk_weights is None:
+            raise ValueError("fused forward requires topk_idx and topk_weights")
+        if not isinstance(x, torch.Tensor) or x.ndim != 2:
+            raise ValueError("x must be a 2D [B,H] torch.Tensor")
+        batch, hidden = (int(v) for v in x.shape)
+        if batch < 0 or batch > int(cfg.B_cap):
+            raise ValueError(f"batch {batch} exceeds B_cap={cfg.B_cap}")
+        if hidden != int(cfg.H):
+            raise ValueError(f"x H={hidden} differs from config H={cfg.H}")
+        if x.device != buffer.device or not x.is_contiguous():
+            raise ValueError("x must be contiguous on the buffer device")
+        if not isinstance(topk_idx, torch.Tensor) or topk_idx.ndim != 2:
+            raise ValueError("topk_idx must be a 2D torch.Tensor")
+        if topk_idx.dtype not in (torch.int32, torch.int64):
+            raise TypeError("topk_idx must be int32 or int64")
+        if tuple(int(v) for v in topk_idx.shape) != (batch, int(cfg.K)):
+            raise ValueError(
+                f"topk_idx must be [{batch},{cfg.K}], got {tuple(topk_idx.shape)}"
+            )
+        if topk_idx.device != buffer.device or not topk_idx.is_contiguous():
+            raise ValueError("topk_idx must be contiguous on the buffer device")
+        if not isinstance(topk_weights, torch.Tensor) or topk_weights.dtype != torch.float32:
+            raise TypeError("topk_weights must be an FP32 torch.Tensor")
+        if tuple(int(v) for v in topk_weights.shape) != (batch, int(cfg.K)):
+            raise ValueError(
+                f"topk_weights must be [{batch},{cfg.K}], got {tuple(topk_weights.shape)}"
+            )
+        if topk_weights.device != buffer.device or not topk_weights.is_contiguous():
+            raise ValueError("topk_weights must be contiguous on the buffer device")
+
+        if x.dtype == torch.bfloat16:
+            if x_sf is not None:
+                raise ValueError("x_sf must be omitted when x is BF16")
+            x_sf_use = self._dummy_u8
+            bf16_input = True
+        elif x.dtype == torch.float8_e4m3fn:
+            if x_sf is None:
+                raise ValueError("FP8 x requires x_sf")
+            if not isinstance(x_sf, torch.Tensor):
+                raise TypeError("x_sf must be a torch.Tensor")
+            if x_sf.dtype == torch.int16:
+                if hidden % 64 or tuple(x_sf.shape) != (batch, hidden // 64):
+                    raise ValueError(
+                        f"packed int16 x_sf must be [{batch},{hidden // 64}], got {tuple(x_sf.shape)}"
+                    )
+                x_sf = x_sf.view(torch.uint8).reshape(batch, hidden // 32)
+            if x_sf.dtype != torch.uint8:
+                raise TypeError("x_sf must be uint8 E8M0 or packed int16")
+            if tuple(int(v) for v in x_sf.shape) != (batch, hidden // 32):
+                raise ValueError(
+                    f"x_sf must be [{batch},{hidden // 32}], got {tuple(x_sf.shape)}"
+                )
+            if x_sf.device != buffer.device or not x_sf.is_contiguous():
+                raise ValueError("x_sf must be contiguous on the buffer device")
+            x_sf_use = x_sf
+            bf16_input = False
+        else:
+            raise TypeError(f"x must be BF16 or float8_e4m3fn, got {x.dtype}")
+
+        if out is not None:
+            if (
+                not isinstance(out, torch.Tensor)
+                or out.dtype != torch.bfloat16
+                or tuple(int(v) for v in out.shape) != (batch, hidden)
+                or out.device != buffer.device
+                or not out.is_contiguous()
+            ):
+                raise ValueError(
+                    f"out must be contiguous BF16 [{batch},{hidden}] on the buffer device"
+                )
+        stats = cumulative_stats
+        if stats is not None:
+            if (
+                not isinstance(stats, torch.Tensor)
+                or stats.dtype != torch.int32
+                or stats.ndim != 1
+                or int(stats.numel()) != int(cfg.L)
+                or stats.device != buffer.device
+                or not stats.is_contiguous()
+            ):
+                raise ValueError(
+                    "cumulative_stats must be contiguous int32 [L] on the buffer device"
+                )
+        return batch, hidden, x_sf_use, bf16_input, stats
+
+    def forward(
+        self,
+        x,
+        x_sf=None,
+        out=None,
+        *,
+        topk_idx=None,
+        topk_weights=None,
+        cumulative_stats=None,
+        activation_clamp=_UNSET,
+    ):
+        import torch
+
+        if activation_clamp is _UNSET:
+            limit = self._clamp_limit
+        else:
+            limit = float(normalize_clamp(activation_clamp))
+        (
+            batch,
+            hidden,
+            x_sf_use,
+            bf16_input,
+            stats,
+        ) = self._validate_forward_inputs(
+            x, x_sf, out, topk_idx, topk_weights, cumulative_stats
+        )
+        if out is None:
+            out = torch.empty((batch, hidden), dtype=torch.bfloat16, device=self.device)
+        cfg = self.cfg
+        buffer = self.buffer
+        weights = self.weights
+        sw1_d = self._sw1_data
+        sw1_s = self._sw1_scale
+        sw2_d = self._sw2_data
+        sw2_s = self._sw2_scale
+        stats_ptr = stats if stats is not None else self._dummy_i32
+        add_stats = 1 if stats is not None else 0
+        epoch = buffer.next_epoch()
+        grid = (self._grid,)
+        _fused_megamoe_kernel[grid](
+            x,
+            x_sf_use,
+            topk_idx,
+            topk_weights,
+            out,
+            stats_ptr,
+            buffer.count_matrix,
+            buffer.recv_x,
+            buffer.recv_sf,
+            buffer.recv_w,
+            buffer.returned,
+            buffer.flags,
+            weights.w1_data,
+            weights.w1_scale,
+            weights.w2_data,
+            weights.w2_scale,
+            sw1_d,
+            sw1_s,
+            sw2_d,
+            sw2_s,
+            self.packed_x,
+            self.packed_sf,
+            self.packed_w,
+            self.x_fp8_ws,
+            self.x_sf_ws,
+            self.gate_up,
+            self.act_fp8,
+            self.act_sf,
+            self.gmm2_out,
+            self.shared_gate_up,
+            self.shared_act_fp8,
+            self.shared_act_sf,
+            self.shared_out,
+            self.recv_counts,
+            self.expert_offsets,
+            self.source_offsets,
+            self.bucket_offsets,
+            self.send_counts,
+            self.send_dest_offsets,
+            self.all_bucket_offsets,
+            self.scatter_map,
+            self.route_pos,
+            self.bucket_routes,
+            self.expert_counts,
+            self._scratch,
+            batch,
+            hidden,
+            int(cfg.I),
+            int(cfg.shared_intermediate),
+            int(cfg.S),
+            epoch,
+            limit,
+            int(cfg.topk_weights_type),
+            add_stats,
+            RANK=int(buffer.rank),
+            P=int(cfg.P),
+            L=int(cfg.L),
+            K=int(cfg.K),
+            BF16_INPUT=bool(bf16_input),
+            GRID=int(self._grid),
+            BLOCK_SLOTS=int(self._block_slots),
+            FLAG_META=int(self._flag_meta),
+            FLAG_DISPATCH=int(self._flag_dispatch),
+            FLAG_COMBINE=int(self._flag_combine),
+            enable_mixed_cv=True,
+            compile_mode="simd",
+            disable_auto_inject_block_sync=True,
+        )
+        return out
+
+    run = forward

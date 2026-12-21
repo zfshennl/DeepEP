@@ -1,5 +1,5 @@
 # Copyright (c) 2026, DeepEP contributors
-"""Experimental MegaMoE Triton operators (W8A8, M2 distributed milestone)."""
+"""Experimental MegaMoE Triton operators (W8A8, M2.5 single fused kernel)."""
 
 from .buffer import (
     SIGNAL_STRIDE,
@@ -34,6 +34,7 @@ from .modules import (
     gmm_swiglu_quant,
     input_quant,
 )
+from .modules.fused import FusedMegaMoEPlan
 from .pipeline import FusedMegaMoE, SharedMegaMoEPlan, TritonMegaMoEPlan
 from .weights import PreparedWeights, WeightPair, prepare_weights_triton
 
@@ -44,6 +45,7 @@ __all__ = [
     "DispatchResult",
     "FinalizeModule",
     "FusedMegaMoE",
+    "FusedMegaMoEPlan",
     "Gmm2Module",
     "GmmSwigluQuantModule",
     "InputQuantModule",
