@@ -8,8 +8,10 @@ that ``tl.dot_scaled`` can load ``[K_tile, N_tile]`` and ``[N_tile, K/32]``
 tiles directly without a runtime transpose.
 
 Only byte reinterpretation is applied to scales.  In particular, int16/int32
-packed scales are viewed as uint8 rather than converted numerically, and W4A8
-formats are represented in the public ``format`` field for future providers.
+packed scales are viewed as uint8 rather than converted numerically.  The
+``fp4_expanded_fp8`` provider implements the offline W4A8 scheme A: every E2M1
+nibble is mapped through the exact E4M3 code table while preserving the raw
+E8M0 scale bytes, so the existing W8A8 GMM kernels consume it unchanged.
 """
 
 from __future__ import annotations
@@ -21,7 +23,34 @@ import numpy as np
 
 
 SUPPORTED_FORMATS = ("fp8", "fp4_expanded_fp8")
-IMPLEMENTED_FORMATS = ("fp8",)
+IMPLEMENTED_FORMATS = ("fp8", "fp4_expanded_fp8")
+
+# Exact E2M1 -> E4M3 code table (low nibble = even logical K element).  All 16
+# E2M1 values are representable in E4M3FN; map codes directly, never through
+# a numeric FP32 cast, to keep byte-level equivalence with reference.expand_fp4_to_fp8.
+_FP4_VALUES = np.array(
+    [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6],
+    dtype=np.float32,
+)
+
+
+def _build_fp4_fp8_lut() -> np.ndarray:
+    codes = np.arange(127)
+    positive = np.where(
+        codes < 8,
+        codes * 2.0**-9,
+        (1 + (codes % 8) / 8) * np.exp2(codes // 8 - 7),
+    ).astype(np.float32)
+    value = np.minimum(np.abs(_FP4_VALUES), 448.0)
+    upper = np.searchsorted(positive, value).clip(0, 126)
+    lower = np.maximum(upper - 1, 0)
+    dl, du = value - positive[lower], positive[upper] - value
+    choose_low = (dl < du) | ((dl == du) & ((lower % 2) == 0))
+    mag = np.where(choose_low, lower, upper).astype(np.uint8)
+    return (mag | (np.signbit(_FP4_VALUES).astype(np.uint8) << 7)).copy()
+
+
+_FP4_FP8_LUT = _build_fp4_fp8_lut()
 
 
 class WeightPair(NamedTuple):
@@ -160,10 +189,39 @@ def _assert_nd_storage(tensor, name: str):
         )
 
 
-def _weight_to_fp8(weight: Any, name: str):
+def _expand_fp4_codes(packed):
+    """Map packed uint8 E2M1 nibbles to contiguous uint8 E4M3 codes."""
+    torch = _torch()
+    if packed.dtype != torch.uint8:
+        raise TypeError(f"packed FP4 weights must be uint8, got {packed.dtype}")
+    if not packed.is_contiguous():
+        packed = packed.contiguous()
+    lut = torch.tensor(_FP4_FP8_LUT, dtype=torch.uint8, device=packed.device)
+    low = (packed & 0x0F).to(torch.int64)
+    high = ((packed >> 4) & 0x0F).to(torch.int64)
+    out = torch.empty(
+        (*packed.shape[:-1], packed.shape[-1] * 2),
+        dtype=torch.uint8,
+        device=packed.device,
+    )
+    out[..., ::2] = lut[low]
+    out[..., 1::2] = lut[high]
+    return out
+
+
+def _weight_to_fp8(weight: Any, name: str, *, weight_format: str = "fp8"):
     torch = _torch()
     tensor = _as_torch(weight, name)
     _assert_nd_storage(tensor, name)
+    if weight_format == "fp4_expanded_fp8":
+        if tensor.dtype != torch.uint8:
+            raise TypeError(
+                f"{name} packed FP4 weight must be uint8, got {tensor.dtype}"
+            )
+        if tensor.ndim not in (2, 3):
+            raise ValueError(f"{name} must be 2D or 3D, got shape {tuple(tensor.shape)}")
+        tensor = _expand_fp4_codes(tensor)
+        return tensor
     if tensor.dtype == torch.uint8:
         # Accept byte-viewed CPU/NUMPY fixtures as E4M3 codes.  Bytes are not
         # transformed, only reinterpreted as the E4M3 storage dtype.
@@ -237,10 +295,12 @@ def _prepare_scale(scale: Any, name: str, experts: int, n: int, k: int, device, 
     return byte_view.reshape(experts, n, k_blocks).clone()
 
 
-def _prepare_projection(pair: Any, name: str, *, shared: bool, gmm1: bool):
+def _prepare_projection(
+    pair: Any, name: str, *, shared: bool, gmm1: bool, weight_format: str
+):
     torch = _torch()
     raw_weight, raw_scale = _split_pair(pair, name)
-    weight = _weight_to_fp8(raw_weight, f"{name}.data")
+    weight = _weight_to_fp8(raw_weight, f"{name}.data", weight_format=weight_format)
     squeezed_expert_dim = False
     if shared:
         if weight.ndim == 2:
@@ -378,17 +438,20 @@ def prepare_weights_triton(
     format: str = "fp8",
     **aliases,
 ):
-    """Prepare W8A8 (and reserve W4A8) ND weights for Triton kernels.
+    """Prepare W8A8 / offline-expanded W4A8 ND weights for Triton kernels.
 
-    Parameters are ``(data, scale)`` pairs.  Routed weights are 3D
-    ``[L, N, K]`` (or 2D only for shared single-expert weights); shared 2D
-    weights are normalized to ``[1, N, K]``.  Scales are interpreted as raw
-    E8M0 bytes and reshaped to N-major ``[E, N, K/32]`` uint8.
+    Parameters are ``(data, scale)`` pairs.  For ``format="fp8"`` routed weights
+    are 3D ``[L, N, K]`` (or 2D only for shared single-expert weights); shared
+    2D weights are normalized to ``[1, N, K]``.  For
+    ``format="fp4_expanded_fp8"`` data is packed uint8 E2M1 with shape
+    ``[..., N, K//2]`` (low nibble = even K) and is expanded offline to E4M3
+    codes with the same E8M0 scale bytes.  Scales are raw E8M0 bytes reshaped
+    to N-major ``[E, N, K/32]`` uint8.
     """
     if format not in SUPPORTED_FORMATS:
         raise ValueError(f"unknown weight format {format!r}; expected one of {SUPPORTED_FORMATS}")
     if format not in IMPLEMENTED_FORMATS:
-        raise NotImplementedError("W4A8 weight providers are reserved for a later milestone; use format='fp8'")
+        raise NotImplementedError(f"weight format {format!r} is not implemented")
 
     alias_map = {
         "l1": "l1_weights",
@@ -425,8 +488,12 @@ def prepare_weights_triton(
 
     prepared = PreparedWeights(format=format)
     if routed[0] is not None:
-        p1, dims1 = _prepare_projection(routed[0], "l1_weights", shared=False, gmm1=True)
-        p2, dims2 = _prepare_projection(routed[1], "l2_weights", shared=False, gmm1=False)
+        p1, dims1 = _prepare_projection(
+            routed[0], "l1_weights", shared=False, gmm1=True, weight_format=format
+        )
+        p2, dims2 = _prepare_projection(
+            routed[1], "l2_weights", shared=False, gmm1=False, weight_format=format
+        )
         e1, h, n1 = dims1
         e2, i2, h2 = dims2
         if e1 != e2 or i2 != n1 // 2 or h2 != h:
@@ -437,8 +504,12 @@ def prepare_weights_triton(
         prepared.w1_data, prepared.w1_scale = p1
         prepared.w2_data, prepared.w2_scale = p2
     if shared[0] is not None:
-        p1, dims1 = _prepare_projection(shared[0], "shared_l1_weights", shared=True, gmm1=True)
-        p2, dims2 = _prepare_projection(shared[1], "shared_l2_weights", shared=True, gmm1=False)
+        p1, dims1 = _prepare_projection(
+            shared[0], "shared_l1_weights", shared=True, gmm1=True, weight_format=format
+        )
+        p2, dims2 = _prepare_projection(
+            shared[1], "shared_l2_weights", shared=True, gmm1=False, weight_format=format
+        )
         e1, h, n1 = dims1
         e2, i2, h2 = dims2
         if e1 != e2 or i2 != n1 // 2 or h2 != h:

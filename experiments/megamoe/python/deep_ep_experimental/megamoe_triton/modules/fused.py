@@ -1,5 +1,5 @@
 # Copyright (c) 2026, DeepEP contributors
-"""M2.5 single-launch fused W8A8 MegaMoE kernel (debug/target milestone).
+"""Single-launch fused W8A8/W4A8-expanded MegaMoE kernel.
 
 This module converges the verified M1/M2 module logic into one mixed Cube/Vector
 Triton kernel launch.  Explicit ``scope(core_mode=...)`` regions separate the
@@ -8,10 +8,16 @@ All inter-rank data exchange keeps the M2 protocol: 64-byte epoch signal slots,
 UDMA ``putmem_nbi`` + ``quiet_lowlevel`` + ``dl.notify``, and
 ``dl.wait`` + ``consume_token`` before reading remote payloads.
 
-The kernel is intentionally staged through local GM workspaces (gate/up,
-activation, GMM2, shared intermediates).  This makes the single-launch fusion
-correct and deterministic first; later milestones can pipeline/overlap the
-Cube and Vector phases without leaving the single kernel.
+M4 optimization keeps the single-kernel contract while:
+* using both AIV subcores for data-parallel vector phases (local compute only;
+  UDMA/notify issuers stay unique per peer on subcore 0),
+* choosing power-of-two Cube tiles from the shape (BN=128, BK up to 256) and
+  applying ``compile_hint(..., "dot_pad_only_k")`` on dot_scaled lhs tiles,
+* overlapping independent Cube/Vector phases (shared GMM1 with dispatch send,
+  routed GMM1 with shared epilogue, shared GMM2 with combine) with 8 phase
+  barriers instead of 12,
+* parallelizing the stable metadata scatter with a per-bucket vectorized
+  cumsum for large-capacity plans while preserving deterministic ordering.
 """
 
 from __future__ import annotations
@@ -35,25 +41,9 @@ from .metadata import MetadataModule
 UDMA_MAX_BYTES = 256 * 1024 * 1024
 _UNSET = object()
 
-# Fixed kernel tile sizes.  K=64 works for H (64-aligned), routed I (128-aligned)
-# and all shared I_s values (32-aligned, with K padded to a multiple of 64 for
-# shared GMM2).  A 32-element BLOCK_K triggers a dot_scaled lowering issue on
-# this compiler, so 64 is the minimum safe tile.  All tiles are powers of two.
-_GMM_BM = 64
-_GMM_BN = 64
-_GMM_BK = 64
-_SH_BM = 32
-_SH_BN = 64
-_SH_BK1 = 64
-_SH_BK2 = 64
-_EPI_BM = 32
-_EPI_BN = 64
-_PACK_BM = 16
-_PACK_BH = 256
-_SELF_ROW_CHUNK = 16
-_SELF_BLOCK_H = 256
-_SELF_BLOCK_SF = 64
-_FINAL_BLOCK_H = 1024
+# Cube tiles are powers of two; BN is fixed at 128 and BK adapts (64/128/256)
+# to the K-axis divisibility and workload size.  A 32-element BLOCK_K triggers
+# a dot_scaled lowering issue on this compiler, so 64 is the minimum safe BK.
 
 
 @triton.jit
@@ -132,6 +122,7 @@ def _fused_metadata(
     FLAG_BASE: tl.constexpr,
     SIGNAL_STRIDE_C: tl.constexpr,
     BLOCK_SLOTS: tl.constexpr,
+    DO_SERIAL_SCATTER: tl.constexpr,
 ):
     E: tl.constexpr = P * L
     EB: tl.constexpr = triton.next_power_of_2(E)
@@ -223,17 +214,57 @@ def _fused_metadata(
             for src in range(P):
                 e_off += tl.load(count_ptr + (src * P + dst) * L + le)
 
-    for slot in range(0, num_slots):
-        route_expert = tl.load(topk_idx + slot).to(tl.int64)
-        route_dst = route_expert // L
-        route_le = route_expert - route_dst * L
-        route_bucket = route_dst * L + route_le
-        route_row = tl.load(scratch + route_bucket)
-        tl.store(scratch + route_bucket, route_row + 1)
-        tl.store(scatter_map + slot, route_row)
-        tl.store(bucket_routes + route_row, slot)
-        bucket_start = tl.load(bucket_offsets + route_bucket)
-        tl.store(route_pos + slot, route_row - bucket_start)
+    if DO_SERIAL_SCATTER:
+        for slot in range(0, num_slots):
+            route_expert = tl.load(topk_idx + slot).to(tl.int64)
+            route_dst = route_expert // L
+            route_le = route_expert - route_dst * L
+            route_bucket = route_dst * L + route_le
+            route_row = tl.load(scratch + route_bucket)
+            tl.store(scratch + route_bucket, route_row + 1)
+            tl.store(scatter_map + slot, route_row)
+            tl.store(bucket_routes + route_row, slot)
+            bucket_start = tl.load(bucket_offsets + route_bucket)
+            tl.store(route_pos + slot, route_row - bucket_start)
+
+
+@triton.jit
+def _fused_metadata_scatter(
+    topk_idx,
+    bucket_offsets,
+    scatter_map,
+    route_pos,
+    bucket_routes,
+    num_slots,
+    pid,
+    GRID: tl.constexpr,
+    E: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Parallel stable slot->bucket-row permutation (one bucket per worker).
+
+    ``bucket_offsets`` has one entry per global expert id ``b`` for this
+    source rank.  Within each bucket, slots are appended in increasing slot
+    order via a per-chunk inclusive ``tl.cumsum``, so the result is identical
+    to the serial scalar scatter loop in ``_fused_metadata`` without atomics.
+    """
+    offs = tl.arange(0, BLOCK)
+    for b in range(pid, E, GRID):
+        base = tl.load(bucket_offsets + b)
+        running = tl.full((), 0, tl.int64)
+        for start in range(0, num_slots, BLOCK):
+            idx = start + offs
+            valid = idx < num_slots
+            experts = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int64)
+            match = (experts == b) & valid
+            m = match.to(tl.int64)
+            c = tl.cumsum(m, axis=0)
+            pos = running + c - 1
+            row = base + pos
+            tl.store(scatter_map + idx, row, mask=match)
+            tl.store(route_pos + idx, pos, mask=match)
+            tl.store(bucket_routes + row, idx, mask=match)
+            running += tl.sum(m, axis=0)
 
 
 @triton.jit
@@ -424,12 +455,14 @@ def _fused_gmm1_cube(
     I_R,
     pid,
     GRID: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    TILE_BK: tl.constexpr,
     L: tl.constexpr,
 ):
     BM: tl.constexpr = 64
-    BN: tl.constexpr = 64
-    BK: tl.constexpr = 64
-    KG: tl.constexpr = 2
+    BN: tl.constexpr = TILE_BN
+    BK: tl.constexpr = TILE_BK
+    KG: tl.constexpr = TILE_BK // 32
     k_blocks = H // 32
     k_iters = H // BK
     n_tiles = tl.cdiv(I_R, BN)
@@ -488,6 +521,7 @@ def _fused_gmm1_cube(
                             mask=n_mask[:, None],
                             other=0,
                         )
+                        ext.compile_hint(x_tile, "dot_pad_only_k")
                         acc_gate = tl.dot_scaled(
                             x_tile, xs_tile, "e4m3", wg_tile, wsg_tile, "e4m3", acc=acc_gate
                         )
@@ -595,12 +629,14 @@ def _fused_gmm2_cube(
     I_R,
     pid,
     GRID: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    TILE_BK: tl.constexpr,
     L: tl.constexpr,
 ):
     BM: tl.constexpr = 64
-    BN: tl.constexpr = 64
-    BK: tl.constexpr = 64
-    KG: tl.constexpr = 2
+    BN: tl.constexpr = TILE_BN
+    BK: tl.constexpr = TILE_BK
+    KG: tl.constexpr = TILE_BK // 32
     i_blocks = I_R // 32
     k_iters = I_R // BK
     n_tiles = tl.cdiv(H, BN)
@@ -647,6 +683,7 @@ def _fused_gmm2_cube(
                             mask=n_mask[:, None],
                             other=0,
                         )
+                        ext.compile_hint(a_tile, "dot_pad_only_k")
                         acc = tl.dot_scaled(
                             a_tile, asf_tile, "e4m3",
                             w_tile, ws_tile, "e4m3", acc=acc,
@@ -672,11 +709,13 @@ def _fused_shared_gmm1_cube(
     S,
     pid,
     GRID: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    TILE_BK: tl.constexpr,
 ):
     BM: tl.constexpr = 32
-    BN: tl.constexpr = 64
-    BK: tl.constexpr = 64
-    KG: tl.constexpr = 2
+    BN: tl.constexpr = TILE_BN
+    BK: tl.constexpr = TILE_BK
+    KG: tl.constexpr = TILE_BK // 32
     k_blocks = H // 32
     k_iters = H // BK
     n_tiles = tl.cdiv(I_S, BN)
@@ -733,6 +772,7 @@ def _fused_shared_gmm1_cube(
                             mask=n_mask[:, None],
                             other=0,
                         )
+                        ext.compile_hint(x_tile, "dot_pad_only_k")
                         acc_gate = tl.dot_scaled(
                             x_tile, xs_tile, "e4m3", wg_tile, wsg_tile, "e4m3", acc=acc_gate
                         )
@@ -838,14 +878,16 @@ def _fused_shared_gmm2_cube(
     S,
     pid,
     GRID: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    TILE_BK: tl.constexpr,
 ):
     BM: tl.constexpr = 32
-    BN: tl.constexpr = 64
-    BK: tl.constexpr = 64
-    KG: tl.constexpr = 2
+    BN: tl.constexpr = TILE_BN
+    BK: tl.constexpr = TILE_BK
+    KG: tl.constexpr = TILE_BK // 32
     pad_blocks = ((I_S + 63) // 64) * 2
     pad_k = pad_blocks * 32
-    k_iters = pad_blocks // 2
+    k_iters = pad_blocks // KG
     n_tiles = tl.cdiv(H, BN)
     m_tiles = tl.cdiv(B, BM)
     tiles_per_s = m_tiles * n_tiles
@@ -891,6 +933,7 @@ def _fused_shared_gmm2_cube(
                 mask=n_mask[:, None],
                 other=0,
             )
+            ext.compile_hint(a_tile, "dot_pad_only_k")
             acc = tl.dot_scaled(
                 a_tile, asf_tile, "e4m3",
                 w_tile, ws_tile, "e4m3", acc=acc,
@@ -1132,22 +1175,26 @@ def _fused_megamoe_kernel(
     K: tl.constexpr,
     BF16_INPUT: tl.constexpr,
     GRID: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    TILE_BK: tl.constexpr,
     BLOCK_SLOTS: tl.constexpr,
     FLAG_META: tl.constexpr,
     FLAG_DISPATCH: tl.constexpr,
     FLAG_COMBINE: tl.constexpr,
+    PARALLEL_SCATTER: tl.constexpr,
 ):
     pid = tl.program_id(0)
     STRIDE: tl.constexpr = 16
+    GRID_V: tl.constexpr = GRID * 2
 
     # Phase 0: optional BF16 -> MXFP8 input quantization.
-    with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 0:
-            if BF16_INPUT:
-                _fused_input_quant(
-                    x_in, x_fp8_ws, x_sf_ws, B, H, pid, GRID, QBM=8
-                )
-    ext.sync_block_all("all", 0)
+    if BF16_INPUT:
+        with ext.scope(core_mode="vector"):
+            _fused_input_quant(
+                x_in, x_fp8_ws, x_sf_ws, B, H,
+                pid * 2 + ext.sub_vec_id(), GRID_V, QBM=8,
+            )
+        ext.sync_block_all("all", 0)
 
     if BF16_INPUT:
         x_rows = x_fp8_ws
@@ -1156,7 +1203,7 @@ def _fused_megamoe_kernel(
         x_rows = x_in
         x_sfs = x_sf_in
 
-    # Phase 1: count exchange + routing metadata tables.
+    # Phase A: count exchange + routing metadata tables.
     with ext.scope(core_mode="vector"):
         if ext.sub_vec_id() == 0:
             if pid == 0:
@@ -1167,21 +1214,33 @@ def _fused_megamoe_kernel(
                     all_bucket_offsets, scatter_map, route_pos,
                     bucket_routes, expert_counts, scratch,
                     B, epoch, RANK, P, L, K,
-                    FLAG_META, STRIDE, BLOCK_SLOTS,
+                    FLAG_META, STRIDE, BLOCK_SLOTS, not PARALLEL_SCATTER,
                 )
     ext.sync_block_all("all", 1)
 
-    # Phase 2: pack source rows into (dst, local_expert) buckets.
-    with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 0:
-            _fused_dispatch_pack(
-                x_rows, x_sfs, topk_weights, bucket_routes,
-                packed_x, packed_sf, packed_w,
-                B * K, H, K, pid, GRID,
+    if PARALLEL_SCATTER:
+        # Phase A2: parallel stable bucket scatter (large-capacity plans).
+        with ext.scope(core_mode="vector"):
+            _fused_metadata_scatter(
+                topk_idx, bucket_offsets, scatter_map, route_pos,
+                bucket_routes, B * K,
+                pid * 2 + ext.sub_vec_id(), GRID_V,
+                P * L, 512,
             )
-    ext.sync_block_all("all", 2)
+        ext.sync_block_all("all", 2)
 
-    # Phase 3: UDMA / local MTE dispatch.
+    # Phase B: pack source rows into (dst, local_expert) buckets.
+    with ext.scope(core_mode="vector"):
+        _fused_dispatch_pack(
+            x_rows, x_sfs, topk_weights, bucket_routes,
+            packed_x, packed_sf, packed_w,
+            B * K, H, K, pid * 2 + ext.sub_vec_id(), GRID_V,
+        )
+    ext.sync_block_all("all", 3)
+
+    # Phase C (overlap):
+    #   Vector: dispatch send (UDMA/MTE)
+    #   Cube:   shared GMM1 (independent of routing once x is ready)
     with ext.scope(core_mode="vector"):
         if ext.sub_vec_id() == 0:
             _fused_dispatch_send(
@@ -1192,9 +1251,21 @@ def _fused_megamoe_kernel(
                 FLAG_DISPATCH, STRIDE,
                 256 * 1024 * 1024, 256 * 1024 * 1024, 64 * 1024 * 1024,
             )
-    ext.sync_block_all("all", 3)
+    with ext.scope(core_mode="cube"):
+        _fused_shared_gmm1_cube(
+            x_rows, x_sfs, sw1_data, sw1_scale, shared_gate_up,
+            B, H, I_S, S, pid, GRID, TILE_BN, TILE_BK,
+        )
+    ext.sync_block_all("all", 4)
 
-    # Phase 4: routed GMM1 (gate/up) on Cube; acquire dispatched receive rows.
+    # Phase D (overlap):
+    #   Cube:   acquire dispatch payloads + routed GMM1 (gate/up)
+    #   Vector: shared SwiGLU + BF16 round + MXFP8 quant
+    with ext.scope(core_mode="vector"):
+        _fused_shared_epilogue(
+            shared_gate_up, shared_act_fp8, shared_act_sf,
+            limit, B, I_S, S, pid * 2 + ext.sub_vec_id(), GRID_V,
+        )
     with ext.scope(core_mode="cube"):
         chain4 = tl.full((), 0, tl.int32)
         for peer in range(P):
@@ -1210,65 +1281,41 @@ def _fused_megamoe_kernel(
         sxp = dl.consume_token(recv_sf, chain4)
         _fused_gmm1_cube(
             xp, sxp, w1_data, w1_scale, gate_up, expert_offsets,
-            H, I_R, pid, GRID, L,
+            H, I_R, pid, GRID, TILE_BN, TILE_BK, L,
         )
-    ext.sync_block_all("all", 4)
-
-    # Phase 5: routed SwiGLU + BF16 round + MXFP8 quant.
-    with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 0:
-            if TOPK_WEIGHTS_TYPE == 1:
-                chain5 = tl.full((), 0, tl.int32)
-                for peer in range(P):
-                    if peer != RANK:
-                        token5 = dl.wait(
-                            flags + (FLAG_DISPATCH + peer) * STRIDE,
-                            1, "sys", "acquire", waitValue=epoch,
-                        )
-                        chain5 = dl.consume_token(chain5, token5)
-                rw5 = dl.consume_token(recv_w, chain5)
-            else:
-                rw5 = recv_w
-            _fused_gmm1_epilogue(
-                gate_up, act_fp8, act_sf, rw5, expert_offsets,
-                limit, I_R, pid, GRID, L, TOPK_WEIGHTS_TYPE,
-            )
     ext.sync_block_all("all", 5)
 
-    # Phase 6: routed GMM2 -> BF16 gmm2_out.
-    with ext.scope(core_mode="cube"):
-        _fused_gmm2_cube(
-            act_fp8, act_sf, w2_data, w2_scale, gmm2_out,
-            expert_offsets, H, I_R, pid, GRID, L,
+    # Phase E: routed SwiGLU + BF16 round + MXFP8 quant (Cube idle).
+    with ext.scope(core_mode="vector"):
+        if TOPK_WEIGHTS_TYPE == 1:
+            chain5 = tl.full((), 0, tl.int32)
+            for peer in range(P):
+                if peer != RANK:
+                    token5 = dl.wait(
+                        flags + (FLAG_DISPATCH + peer) * STRIDE,
+                        1, "sys", "acquire", waitValue=epoch,
+                    )
+                    chain5 = dl.consume_token(chain5, token5)
+            rw5 = dl.consume_token(recv_w, chain5)
+        else:
+            rw5 = recv_w
+        _fused_gmm1_epilogue(
+            gate_up, act_fp8, act_sf, rw5, expert_offsets,
+            limit, I_R, pid * 2 + ext.sub_vec_id(), GRID_V, L, TOPK_WEIGHTS_TYPE,
         )
     ext.sync_block_all("all", 6)
 
-    # Phase 7: shared dense GMM1 (gate/up) on Cube.
+    # Phase F: routed GMM2 -> BF16 gmm2_out.
     with ext.scope(core_mode="cube"):
-        _fused_shared_gmm1_cube(
-            x_rows, x_sfs, sw1_data, sw1_scale, shared_gate_up,
-            B, H, I_S, S, pid, GRID,
+        _fused_gmm2_cube(
+            act_fp8, act_sf, w2_data, w2_scale, gmm2_out,
+            expert_offsets, H, I_R, pid, GRID, TILE_BN, TILE_BK, L,
         )
     ext.sync_block_all("all", 7)
 
-    # Phase 8: shared SwiGLU + BF16 round + MXFP8 quant.
-    with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 0:
-            _fused_shared_epilogue(
-                shared_gate_up, shared_act_fp8, shared_act_sf,
-                limit, B, I_S, S, pid, GRID,
-            )
-    ext.sync_block_all("all", 8)
-
-    # Phase 9: shared dense GMM2 -> per-expert BF16 shared_out.
-    with ext.scope(core_mode="cube"):
-        _fused_shared_gmm2_cube(
-            shared_act_fp8, shared_act_sf, sw2_data, sw2_scale,
-            shared_out, B, H, I_S, S, pid, GRID,
-        )
-    ext.sync_block_all("all", 9)
-
-    # Phase 10: combine GMM2 rows back to each source's returned buffer.
+    # Phase G (overlap):
+    #   Vector: combine GMM2 rows back to each source's returned buffer
+    #   Cube:   shared dense GMM2 -> per-expert BF16 shared_out
     with ext.scope(core_mode="vector"):
         if ext.sub_vec_id() == 0:
             _fused_combine_send(
@@ -1276,22 +1323,26 @@ def _fused_megamoe_kernel(
                 all_bucket_offsets, flags, epoch, H, pid, GRID,
                 RANK, P, L, FLAG_COMBINE, STRIDE, 128 * 1024 * 1024,
             )
-    ext.sync_block_all("all", 10)
+    with ext.scope(core_mode="cube"):
+        _fused_shared_gmm2_cube(
+            shared_act_fp8, shared_act_sf, sw2_data, sw2_scale,
+            shared_out, B, H, I_S, S, pid, GRID, TILE_BN, TILE_BK,
+        )
+    ext.sync_block_all("all", 8)
 
-    # Phase 11: acquire returned rows + shared experts + stats -> BF16 y.
+    # Phase H: acquire returned rows + shared experts + stats -> BF16 y.
     with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 0:
-            _fused_finalize(
-                returned, scatter_map, topk_weights, shared_out,
-                out_y, expert_counts, stats, flags,
-                B, H, epoch, limit, pid, GRID, RANK, P, L, K, S,
-                TOPK_WEIGHTS_TYPE, ADD_STATS, FLAG_COMBINE, STRIDE,
-            )
-    ext.sync_block_all("all", 11)
+        _fused_finalize(
+            returned, scatter_map, topk_weights, shared_out,
+            out_y, expert_counts, stats, flags,
+            B, H, epoch, limit, pid * 2 + ext.sub_vec_id(), GRID_V,
+            RANK, P, L, K, S,
+            TOPK_WEIGHTS_TYPE, ADD_STATS, FLAG_COMBINE, STRIDE,
+        )
 
 
 class FusedMegaMoEPlan:
-    """Single-launch distributed W8A8 MegaMoE plan (M2.5 debug target).
+    """Single-launch distributed W8A8/W4A8-expanded MegaMoE plan.
 
     The complete forward (input quant, count exchange, dispatch, routed GMM1 +
     SwiGLU + MX quant, routed GMM2, shared GMM1/GMM2, combine, finalize, stats)
@@ -1336,6 +1387,9 @@ class FusedMegaMoEPlan:
             if int(cfg.shared_intermediate) % 32:
                 raise ValueError("shared_intermediate must be divisible by 32")
         cfg.validate_shared_batch(int(cfg.B_cap))
+        # Validate symmetric/local capacity before allocating any workspace so
+        # oversized target shapes fail deterministically without touching HBM.
+        self.capacity_report = cfg.validate_capacity(int(cfg.B_cap))
         self.activation_clamp = (
             cfg.activation_clamp if activation_clamp is _UNSET else activation_clamp
         )
@@ -1377,15 +1431,42 @@ class FusedMegaMoEPlan:
         self.act_fp8 = empty((max_rows, inter), torch.float8_e4m3fn)
         self.act_sf = empty((max_rows, inter // 32), torch.uint8)
         self.gmm2_out = empty((max_rows, hidden), torch.bfloat16)
-        self.shared_gate_up = empty((s_cap, int(cfg.B_cap), 2 * inter_s), torch.bfloat16)
         inter_s_pad = ((inter_s + 63) // 64) * 64
-        self.shared_act_fp8 = empty(
-            (s_cap, int(cfg.B_cap), inter_s_pad), torch.float8_e4m3fn
-        )
-        self.shared_act_sf = empty(
-            (s_cap, int(cfg.B_cap), inter_s_pad // 32), torch.uint8
-        )
-        self.shared_out = empty((s_cap, int(cfg.B_cap), hidden), torch.bfloat16)
+        self._tile_bn = 128
+        self.use_parallel_scatter = bool(int(cfg.B_cap) * int(cfg.K) >= 1024)
+        # Larger BK halves scale/K-loop events but must divide every K axis.
+        if (
+            hidden * inter >= 1048576
+            and hidden % 256 == 0
+            and inter % 256 == 0
+            and (int(cfg.S) == 0 or inter_s_pad % 256 == 0)
+        ):
+            self._tile_bk = 256
+        elif (
+            hidden % 128 == 0
+            and inter % 128 == 0
+            and (int(cfg.S) == 0 or inter_s_pad % 128 == 0)
+        ):
+            self._tile_bk = 128
+        else:
+            self._tile_bk = 64
+        if int(cfg.S) > 0:
+            self.shared_gate_up = empty((s_cap, int(cfg.B_cap), 2 * inter_s), torch.bfloat16)
+            self.shared_act_fp8 = empty(
+                (s_cap, int(cfg.B_cap), inter_s_pad), torch.float8_e4m3fn
+            )
+            self.shared_act_sf = empty(
+                (s_cap, int(cfg.B_cap), inter_s_pad // 32), torch.uint8
+            )
+            self.shared_out = empty((s_cap, int(cfg.B_cap), hidden), torch.bfloat16)
+        else:
+            # S=0 never touches the shared workspaces in the kernel; keep
+            # typed 1-element dummies so large routed-only configs do not
+            # reserve [B_cap, H] shared buffers.
+            self.shared_gate_up = empty((1,), torch.bfloat16)
+            self.shared_act_fp8 = empty((1,), torch.float8_e4m3fn)
+            self.shared_act_sf = empty((1,), torch.uint8)
+            self.shared_out = empty((1,), torch.bfloat16)
         self._dummy_i32 = empty((max(int(cfg.L), 1),), torch.int32)
         self._dummy_fp8 = empty((1,), torch.float8_e4m3fn)
         self._dummy_u8 = empty((1,), torch.uint8)
@@ -1635,10 +1716,13 @@ class FusedMegaMoEPlan:
             K=int(cfg.K),
             BF16_INPUT=bool(bf16_input),
             GRID=int(self._grid),
+            TILE_BN=int(self._tile_bn),
+            TILE_BK=int(self._tile_bk),
             BLOCK_SLOTS=int(self._block_slots),
             FLAG_META=int(self._flag_meta),
             FLAG_DISPATCH=int(self._flag_dispatch),
             FLAG_COMBINE=int(self._flag_combine),
+            PARALLEL_SCATTER=self.use_parallel_scatter,
             enable_mixed_cv=True,
             compile_mode="simd",
             disable_auto_inject_block_sync=True,

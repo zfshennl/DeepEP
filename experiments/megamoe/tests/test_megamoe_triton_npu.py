@@ -366,3 +366,45 @@ def test_finalize_type0_type1_negative_weights_and_stats():
     expected = bf16(shared_np.sum(axis=0))
     np.testing.assert_array_equal(out.float().cpu().numpy(), expected)
     np.testing.assert_array_equal(stats.cpu().numpy(), np.array([8, 9, 10, 11], dtype=np.int32))
+
+
+def test_fp4_expanded_fp8_weights_run_existing_w8a8_kernel():
+    hidden, intermediate, batch, seed = 256, 128, 3, 501
+    raw1, raw2 = make_weights(1, hidden, intermediate, seed, native_fp8=False)
+    prepared = prepare_weights_triton(
+        shared_l1_weights=(torch.from_numpy(raw1[0][0].copy()), torch.from_numpy(raw1[1][0].copy())),
+        shared_l2_weights=(torch.from_numpy(raw2[0][0].copy()), torch.from_numpy(raw2[1][0].copy())),
+        format="fp4_expanded_fp8",
+    )
+    assert prepared.format == "fp4_expanded_fp8"
+    cfg = TritonPlanConfig(
+        H=hidden, I=128, S=1, B_cap=8, shared_intermediate_hidden=intermediate,
+        activation_clamp=10.0,
+    )
+    rng = np.random.default_rng(seed + 1)
+    x_bf = bf16(rng.normal(0, 0.2, (batch, hidden)).astype(np.float32))
+    x_codes, x_scale = quantize_input(x_bf)
+    x = _to_device(x_codes).view(torch.float8_e4m3fn)
+    x_sf = _to_device(x_scale)
+    out_y = torch.empty((batch, hidden), dtype=torch.bfloat16, device="npu:0")
+    SharedModule(cfg).run(
+        x,
+        x_sf,
+        (
+            prepared.shared_w1_data.to("npu:0"),
+            prepared.shared_w1_scale.to("npu:0"),
+        ),
+        (
+            prepared.shared_w2_data.to("npu:0"),
+            prepared.shared_w2_scale.to("npu:0"),
+        ),
+        out_y=out_y,
+    )
+    torch.npu.synchronize()
+    x_deq = dequantize_input(x_codes, x_scale)
+    w1 = unpack_weight((raw1[0][0], raw1[1][0]), fp8=False)
+    w2 = unpack_weight((raw2[0][0], raw2[1][0]), fp8=False)
+    ref = shared_finalize(shared_expert_forward(x_deq, w1[None], w2[None], 10.0))
+    got = out_y.float().cpu().numpy()
+    assert compare(got, ref)["passed"]
+    assert error_metrics(got, ref)["relative_rmse"] < 0.03

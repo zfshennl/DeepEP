@@ -23,10 +23,7 @@ import os
 import triton
 import triton.language as tl
 
-from .config import TritonPlanConfig
-
-SHMEM_PAGE_SIZE = 2 * 1024 * 1024
-ACLSHMEM_MAX_LOCAL_SIZE = 40 * 1024 * 1024 * 1024
+from .config import ACLSHMEM_MAX_LOCAL_SIZE, TritonPlanConfig
 
 # One 64-byte cache-line slot per signal.  int32 matches the verified
 # Ascend950 ``dl.notify`` / ``dl.wait`` path in the tutorials.
@@ -118,14 +115,21 @@ class TritonSymmBuffer:
             ("flags", (flag_elements,), flag_dtype),
         ]
         required = sum(_nbytes(shape, dtype) for _, shape, dtype in shapes)
-        # Round the heap to SHMEM pages and leave a little allocator padding.
-        heap_bytes = -(-(required + 4 * SHMEM_PAGE_SIZE) // SHMEM_PAGE_SIZE) * SHMEM_PAGE_SIZE
-        if heap_bytes > ACLSHMEM_MAX_LOCAL_SIZE:
-            raise ValueError(
-                f"TritonSymmBuffer requires {heap_bytes / 2**30:.2f} GiB symmetric heap, "
-                f"exceeding the {ACLSHMEM_MAX_LOCAL_SIZE / 2**30:.0f} GiB ACLSHMEM cap"
+        report = cfg.capacity_report()
+        if int(report["symmetric_required_bytes"]) != required:
+            raise AssertionError(
+                "buffer geometry and capacity report disagree: "
+                f"{required} != {report['symmetric_required_bytes']}"
             )
+        if not report["symmetric_ok"]:
+            # Keep the explicit symmetric-only error so callers see the ACLSHMEM cap.
+            raise ValueError(
+                f"TritonSymmBuffer requires {report['symmetric_heap_bytes'] / 2**30:.2f} GiB "
+                f"symmetric heap, exceeding the {ACLSHMEM_MAX_LOCAL_SIZE / 2**30:.0f} GiB ACLSHMEM cap"
+            )
+        heap_bytes = int(report["symmetric_heap_bytes"])
         self.heap_bytes = heap_bytes
+        self.capacity_report = report
 
         import shmem as ash
 
