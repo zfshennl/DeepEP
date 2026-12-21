@@ -12,6 +12,7 @@ from deep_ep_experimental.megamoe_triton import (
     build_count_matrix,
     gmm2,
     gmm_swiglu_quant,
+    plan_metadata_outputs,
     plan_receive_layout,
     plan_routing,
     plan_source_layout,
@@ -309,3 +310,54 @@ def test_shared_s0_cpu_shape_and_reference_helpers():
     summed = shared_finalize(shared)
     assert summed.shape == (2, 64)
     np.testing.assert_array_equal(summed, bf16(shared[0] + shared[1]))
+
+
+def test_metadata_planner_outputs_match_layout_golden():
+    world, local, batch, topk = 4, 2, 7, 2
+    rng = np.random.default_rng(23)
+    routes = [
+        np.stack([rng.choice(world * local, topk, replace=False) for _ in range(batch)])
+        for _ in range(world)
+    ]
+    matrix = build_count_matrix(routes, world, local)
+    for rank in range(world):
+        golden = plan_metadata_outputs(routes, rank, local)
+        source = plan_source_layout(routes[rank], world, local)
+        receive = plan_receive_layout(matrix, rank)
+        np.testing.assert_array_equal(golden["count_matrix"], matrix)
+        np.testing.assert_array_equal(golden["recv_counts"], receive.counts)
+        np.testing.assert_array_equal(golden["expert_offsets"], receive.expert_offsets)
+        np.testing.assert_array_equal(golden["source_offsets"], receive.source_offsets)
+        np.testing.assert_array_equal(golden["bucket_offsets"], source.bucket_offsets)
+        np.testing.assert_array_equal(golden["send_counts"], source.counts)
+        np.testing.assert_array_equal(golden["scatter_map"], source.scatter_map)
+        np.testing.assert_array_equal(golden["route_pos"], source.route_pos)
+        np.testing.assert_array_equal(golden["bucket_routes"], source.bucket_routes)
+        np.testing.assert_array_equal(
+            golden["expert_counts"], np.diff(receive.expert_offsets)
+        )
+        for src in range(world):
+            src_layout = plan_source_layout(routes[src], world, local)
+            np.testing.assert_array_equal(
+                golden["all_bucket_offsets"][src], src_layout.bucket_offsets.ravel()
+            )
+        for dst in range(world):
+            dst_receive = plan_receive_layout(matrix, dst)
+            np.testing.assert_array_equal(
+                golden["send_dest_offsets"][dst], dst_receive.source_offsets[:, rank]
+            )
+
+    # Skewed routing leaves empty destination ranks with zero receive rows.
+    skewed = [np.tile(np.array([0, 1], dtype=np.int64), (3, 1)) for _ in range(world)]
+    empty_rank = plan_metadata_outputs(skewed, world - 1, local)
+    assert int(empty_rank["expert_offsets"][-1]) == 0
+    assert empty_rank["scatter_map"].shape == (6,)
+    np.testing.assert_array_equal(empty_rank["recv_counts"], 0)
+    np.testing.assert_array_equal(empty_rank["source_offsets"], 0)
+
+    # B=0 keeps all tables well-shaped and zero-valued.
+    empty_routes = [np.zeros((0, topk), dtype=np.int64) for _ in range(world)]
+    zero = plan_metadata_outputs(empty_routes, 0, local)
+    assert zero["scatter_map"].size == 0
+    np.testing.assert_array_equal(zero["expert_offsets"], 0)
+    np.testing.assert_array_equal(zero["all_bucket_offsets"], 0)
