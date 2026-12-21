@@ -173,6 +173,8 @@ class TritonPlanConfig:
         inter_s = int(self.shared_intermediate)
         inter_s_pad = _align_up(inter_s, 64)
 
+        max_mblocks = (max_recv_rows + 63) // 64 + local
+        max_shared_mblocks = s * ((b_cap + 31) // 32) if s > 0 else 0
         symmetric = {
             "count_matrix_bytes": p * p * local * 8,
             "recv_x_bytes": max_recv_rows * h,
@@ -180,6 +182,8 @@ class TritonPlanConfig:
             "recv_w_bytes": max_recv_rows * 4,
             "returned_bytes": returned_rows * h * 2,
             "flags_bytes": 3 * p * 16 * 4,  # NUM_STAGES * P slots * 16 int32
+            # Per-mblock ready counters (activation-ready, GMM2-ready).
+            "pipe_flags_bytes": (2 * max_mblocks + max_shared_mblocks + 1) * 16 * 4,
         }
         symmetric_required = sum(symmetric.values())
         symmetric_heap = _align_up(symmetric_required + 4 * SHMEM_PAGE_SIZE, SHMEM_PAGE_SIZE)
@@ -226,6 +230,7 @@ class TritonPlanConfig:
             "meta_route_pos_bytes": max_slots * 8,
             "meta_bucket_routes_bytes": max_slots * 8,
             "meta_expert_counts_bytes": local * 8,
+            "meta_mblock_offsets_bytes": (local + 1) * 8,
             "meta_scratch_bytes": e * 8,
         }
 
@@ -257,6 +262,8 @@ class TritonPlanConfig:
             "I_s_pad": inter_s_pad,
             "max_slots": max_slots,
             "max_recv_rows": max_recv_rows,
+            "max_mblocks": max_mblocks,
+            "max_shared_mblocks": max_shared_mblocks,
             "returned_rows": returned_rows,
             **symmetric,
             "symmetric_required_bytes": symmetric_required,

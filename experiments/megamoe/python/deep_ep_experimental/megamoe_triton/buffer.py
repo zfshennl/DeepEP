@@ -105,6 +105,10 @@ class TritonSymmBuffer:
         self.num_flag_slots = NUM_STAGES * self.world_size
         flag_elements = self.num_flag_slots * SIGNAL_STRIDE
         flag_dtype = torch.int32
+        self.max_mblocks = (self.max_recv_rows + 63) // 64 + self.local_experts
+        self.max_shared_mblocks = (
+            int(cfg.S) * ((int(cfg.B_cap) + 31) // 32) if int(cfg.S) > 0 else 0
+        )
 
         shapes = [
             ("count_matrix", (self.world_size, self.world_size, self.local_experts), torch.int64),
@@ -113,6 +117,7 @@ class TritonSymmBuffer:
             ("recv_w", (self.max_recv_rows,), torch.float32),
             ("returned", (self.returned_rows, self.hidden), torch.bfloat16),
             ("flags", (flag_elements,), flag_dtype),
+            ("pipe_flags", ((2 * self.max_mblocks + self.max_shared_mblocks + 1) * SIGNAL_STRIDE,), flag_dtype),
         ]
         required = sum(_nbytes(shape, dtype) for _, shape, dtype in shapes)
         report = cfg.capacity_report()
@@ -164,13 +169,14 @@ class TritonSymmBuffer:
             raise
 
     def _zero_flags(self):
-        elements = int(self.flags.numel())
-        if elements == 0:
-            return
         block = 512
-        _zero_signals_kernel[(triton.cdiv(elements, block),)](
-            self.flags, elements, BLOCK=block
-        )
+        for tensor in (self.flags, self.pipe_flags):
+            elements = int(tensor.numel())
+            if elements == 0:
+                continue
+            _zero_signals_kernel[(triton.cdiv(elements, block),)](
+                tensor, elements, BLOCK=block
+            )
 
     def next_epoch(self) -> int:
         if self._destroyed:
