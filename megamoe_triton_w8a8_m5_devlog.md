@@ -1,7 +1,7 @@
-# MegaMoE Triton W8A8 M5 优化日志（开发中，NPU 验证暂停）
+# MegaMoE Triton W8A8 M5 优化日志（EP4 已验证）
 
 > 按照 `megamoe_triton_vs_ascendc_phase_diff.md` 第 11 节的优先级 **2 → 1 → 3** 继续优化。
-> 代码仍保持单个 `_fused_megamoe_kernel` launch；本章节记录代码改动和饱和前已完成的 EP4 基准，新增的第 3 项（Combine 流式化）以及第 1/2 项的最后调整尚待在空闲卡上完成 NPU 正确性/回归验证。
+> 代码保持单个 `_fused_megamoe_kernel` launch；第 2 → 1 → 3 项及 DSV4.1 需求均已在 EP4 上完成正确性、单 kernel profiler 与延迟基准验证。
 
 ## 1. 本轮实现（按 2 → 1 → 3 顺序）
 
@@ -40,7 +40,7 @@
 - 保持 dispatch send 按 peer 分布在 `pid<P` 的 vector subcore 上并发，Cube 侧
   shared GMM1 与其重叠。
 
-### 1.3 第 3 项：Combine 流式化（代码已实现，NPU 验证待恢复）
+### 1.3 第 3 项：Combine 流式化
 
 - **GMM2 tile 完成发布**：
   - `_fused_gmm2_cube` 每个 tile 写回 `gmm2_out` 后向 AIV0 发 block-local
@@ -56,13 +56,16 @@
   - 使用现有 `dl.wait(..., acquire)` + `consume_token` 链路等待 g2 计数，
     以覆盖 AIV 子核对 `gmm2_out` 的读取顺序。
 - **shared 流式化**：
-  - `_fused_shared_epilogue` 每个 tile 完成后对 shared mblock 计数
-    `signal_op ADD`；
+  - `_fused_shared_epilogue` 在 AIV0 上完成 routed GMM2 计数后执行，每个
+    tile 完成后对 shared mblock 计数 `signal_op ADD`（AIV0 侧 ADD 路径有效）；
   - `_fused_shared_gmm2_cube` 在 Cube 上按 shared mblock 等待该计数达到
-    `ceil(I_S/64)`，与 routed GMM2 在 Cube 内顺序执行，但和 AIV1 的 combine
+    `ceil(I_S/64)`，与 routed GMM2 在 Cube 内顺序执行，并和 AIV1 的 combine
     流式重叠；
   - 删除原 Phase G 的 combine/shared-GMM2 全局 barrier；仅保留 Phase D 后
-    一个全局 barrier 5，然后进入 finalize。
+    一个全局 barrier 5，然后进入 finalize；
+  - `TritonSymmBuffer` 的 shared 计数槽按最大支持 `S=8` 预留，使 `S=0`
+    几何构造的 buffer 也可复用给 `S>0` 的 plan，避免 shared 计数槽与
+    metadata 槽重叠/越界。
 
 ## 2. 饱和前已测结果（EP4，`test_megamoe_triton_m4_bench.py`）
 
@@ -76,8 +79,17 @@
 | 第 1 项（并行 scatter + count 广播 + BH1024 pack） | 0.191 ms | 0.170 ms |
 
 （第 1 项中的 `HAS_SHARED`/self-dispatch 免 barrier 实验未保留，最终代码保留无条件
-barrier 4 以降低未验证路径风险；上表 0.191/0.170 是恢复 barrier 4 之前的紧邻配置，
-后续需要在空闲卡上复测最终版本。第 3 项仅完成静态检查，上述数字不包含第 3 项收益。）
+barrier 4 以降低未验证路径风险。以下是 M5 最终代码在 EP4 上的复测结果，
+`ASCEND_RT_VISIBLE_DEVICES=0,1,3,5`，`iters=20`，event 中位数。）
+
+| 形状/用例 | wall | event |
+|---|---:|---:|
+| target `s1_fp8_b16_clamp10` | 0.199 ms | 0.191 ms |
+| target `s0_fp8_b16` | 0.174 ms | 0.166 ms |
+| smoke `s0_fp8_b96` | 0.121 ms | 0.112 ms |
+| smoke `s1_fp8_b96_clamp10_is256` | 0.124 ms | 0.117 ms |
+| smoke `s1_fp8_b17_type1_is128` | 0.107 ms | 0.097 ms |
+| smoke `s1_fp8_b1` | 0.094 ms | 0.086 ms |
 
 ## 3. 阶段定位（饱和前 profiler 消融摘录）
 
@@ -95,19 +107,42 @@ barrier 4 以降低未验证路径风险；上表 0.191/0.170 是恢复 barrier 
 
 优化后第 1 项在 metadata/scatter/pack 侧已带来约 40–50 us 的设备时间下降；后续恢复卡资源后应重新做同口径 profiler 确认第 3 项流式 combine 的增量收益。
 
-## 4. 当前静态检查状态
+## 4. 最终验证状态
 
-- `python -m py_compile`：通过（`fused.py` / `config.py` / `buffer.py`）。
-- `ruff check`：通过。
-- CPU 契约测试：`15 passed`（含 `pipe_flags` / `mblock_offsets` 容量核对）。
-- NPU 测试（M2.5/M3/M4 与第 3 项回归）未运行：`npu-smi info` 显示卡上已有
-  `VLLM::Worker_DP` 任务占满显存/算力，等待用户通知空闲后再跑。
+- `python -m py_compile` / `ruff check`：通过。
+- CPU 契约测试：`19 passed`（含 DSV4.1 配置、目标容量、`routed_scaling_factor`、
+  混合 FP4/FP8 provider 与 `pipe_flags` 容量核对）。
+- M2.5 fused 回归：全部 9 例 PASS（覆盖 S=0/1/2、BF16、type1、tail `I_s`、B=0），
+  profiler gate 仅 1 个 `_fused_megamoe_kernel`。
+- M2 调试链路回归：metadata/dispatch/combine/pipeline 全部 PASS。
+- M3 目标形状：`ep32_bs96`（H=5120 I=2304 clamp10）与 `deepseek_v4_pro` 全部 PASS。
+- M4 回归：并行 scatter、W4A8 provider、DSV4.1 混合 routed-FP4/shared-FP8、
+  折权/外部 `routed_scaling_factor=1.5` 与 BF16 输入共 6 例 PASS。
+- 单卡 NPU 测试：`13 passed`（含 finalize routed-only 缩放与 shared 不缩放验证）。
+- `test_megamoe_triton_m4_bench.py`：target 与 smoke 基准均退出 0（见第 2 节）。
 
-## 5. 恢复 NPU 后的验证清单
+## 5. S1 卡死根因记录
 
-1. 跑 `test_megamoe_triton_fused.py` 全部 9 例（覆盖 S=0/1/2、BF16、type1、tail `I_s`、B=0）；
-2. 跑 `test_megamoe_triton_m4.py`（并行 cumsum scatter 大 B_cap 路径、W4A8 provider）；
-3. 跑 `test_megamoe_triton_m3.py`（目标 H/I deepseek_v4_pro 与 ep32_bs96）；
-4. 跑 `test_megamoe_triton_m4_bench.py`（target `s1/s0`）并复测 smoke；
-5. 若第 3 项 `dl.wait`/共享计数器或 shared epilogue AIV1 信号路径有偏差，优先检查
-   block-local event 13/14 配对、shared mblock 计数重置、以及 AIV 子核等待内存可见性。
+- `TritonSymmBuffer` 早期按构造时的 `cfg.S` 计算 shared mblock 计数槽数量；
+  M2.5/M3/M4/bench 使用 `S=0` 的 buffer 跑 `S>0` 用例时，shared 计数槽数量为 0，
+  shared 计数落到 metadata 槽上。现按最大支持 `S=8` 固定预留。
+- 探针确认 AIV subcore1 上的 `signal_op ADD` 不产生计数更新，因此 shared epilogue
+  改由 AIV0 在 routed GMM2 计数发布后执行 `signal_op ADD`，Cube shared GMM2 等待
+  该计数；S=1/2 全部用例现已通过。
+
+## 6. DSV4.1 需求接入（代码、CPU 与 EP4 NPU 验证已完成）
+
+按 `dsv41_megamoe_requirements.md` 补齐以下内容：
+
+- **`activation_clamp` 配置修正**：`configs/deepseek_v4_1.json` 显式加入 `"activation_clamp": 10`，避免 DSV4.1 Golden/benchmark 默认落入无 clamp。
+- **`routed_scaling_factor`（只缩放 routed）**：
+  - `TritonPlanConfig` 新增 `routed_scaling_factor=1.0`（有限非负 FP32）与 `normalize_routed_scaling_factor`；
+  - fused `_fused_megamoe_kernel/_fused_finalize` 以及模块化 `_finalize_kernel/FinalizeModule` 在 routed 求和后、shared 累加前应用缩放；`SCALE_ROUTED` constexpr 在因子为 1.0 时跳过乘法，不增加默认路径开销；
+  - `FusedMegaMoEPlan` 支持构造和 `forward` 覆盖；支持两种等价放置：调用方把 1.5 折进 `topk_weights`（因子保持 1.0），或由 finalize 只对 routed 乘 1.5、shared 不缩放。
+- **routed/shared 混合权重格式**：
+  - `prepare_weights_triton` 新增 `routed_format`/`shared_format` 独立覆盖，`PreparedWeights` 记录 `routed_format`/`shared_format`/`is_mixed`；
+  - 支持 DSV4.1 官方组合：routed `fp4_expanded_fp8`（离线 E2M1→E4M3 展开）+ shared `fp8`，两者共用现有 W8A8 GMM 内核；scale 仍按 raw E8M0 字节 N-major `[E,N,K/32]`。
+- **测试补充**：
+  - CPU 契约：`deepseek_v4_1.json` 内容、EP32 L12 / EP16 L24 / DSpark E128 K3 目标容量、`routed_scaling_factor` 校验、混合 FP4/FP8 provider 字节布局、H=5120/I=2304 下 `H/32=160`/`I/32=72` scale 形状；`test_megamoe_triton_cpu.py` 现为 **19 passed**；
+  - NPU 已验证：`test_megamoe_triton_npu.py` finalize routed-only 缩放用例通过；`test_megamoe_triton_m4.py` 混合权重、折权/外部缩放两种放置及 BF16 输入用例全部通过。
+- NPU 设备状态：使用空闲卡 `ASCEND_RT_VISIBLE_DEVICES=0,1,3,5` 串行运行，未运行其他非空闲卡任务。
