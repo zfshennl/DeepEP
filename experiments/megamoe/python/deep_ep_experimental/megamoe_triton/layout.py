@@ -178,3 +178,47 @@ def plan_routing(topk_idx_per_source, world_size: int, local_experts: int, dest_
     ]
     receive = plan_receive_layout(matrix, dest_rank, validate=validate)
     return matrix, sources, receive
+
+
+def plan_metadata_outputs(topk_idx_per_source, rank: int, local_experts: int, *, validate: bool = True):
+    """CPU golden for the device metadata module.
+
+    Returns a dict of numpy arrays with exactly the layouts produced by
+    ``MetadataModule.run`` (int64 throughout, flattened row-major).
+    """
+    world_size = len(topk_idx_per_source)
+    if not 0 <= rank < world_size:
+        raise ValueError(f"rank must be in [0,{world_size}), got {rank}")
+    matrix = build_count_matrix(topk_idx_per_source, world_size, local_experts, validate=validate)
+    source = plan_source_layout(topk_idx_per_source[rank], world_size, local_experts, validate=validate)
+    receive = plan_receive_layout(matrix, rank, validate=validate)
+
+    # Prefix offsets of every source rank's (dst, local_expert) buckets.
+    all_bucket_offsets = np.zeros((world_size, world_size * local_experts), dtype=np.int64)
+    for src in range(world_size):
+        flat = matrix[src].reshape(-1)
+        bounds = np.zeros(flat.size + 1, dtype=np.int64)
+        np.cumsum(flat, out=bounds[1:])
+        all_bucket_offsets[src] = bounds[:-1]
+
+    # For this source rank's bucket (dst, le), the offset in dst's receive
+    # buffer at which the (le, rank) source segment begins.
+    send_dest_offsets = np.zeros((world_size, local_experts), dtype=np.int64)
+    for dst in range(world_size):
+        receive_dst = plan_receive_layout(matrix, dst, validate=validate)
+        send_dest_offsets[dst] = receive_dst.source_offsets[:, rank]
+
+    return {
+        "count_matrix": matrix,
+        "recv_counts": receive.counts.copy(),
+        "expert_offsets": receive.expert_offsets.copy(),
+        "source_offsets": receive.source_offsets.copy(),
+        "bucket_offsets": source.bucket_offsets.copy(),
+        "send_counts": source.counts.copy(),
+        "send_dest_offsets": send_dest_offsets,
+        "all_bucket_offsets": all_bucket_offsets,
+        "scatter_map": source.scatter_map.copy(),
+        "route_pos": source.route_pos.copy(),
+        "bucket_routes": source.bucket_routes.copy(),
+        "expert_counts": np.diff(receive.expert_offsets).astype(np.int64),
+    }
