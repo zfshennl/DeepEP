@@ -2,9 +2,12 @@
 """MegaMoE Triton plans.
 
 The single-card shared-only path remains one fused kernel launch.  The
-distributed path added for M2 is the explicit multi-module debug scaffold
-(metadata -> input_quant (optional) -> dispatch -> gmm1 -> gmm2 + shared ->
-combine -> finalize); it is not the final single-kernel product form.
+distributed M2 debug scaffold (metadata -> input_quant (optional) -> dispatch ->
+gmm1 -> gmm2 + shared -> combine -> finalize) is still available through
+``TritonMegaMoEPlan(..., buffer=..., single_kernel=False)``.  The M2.5 target
+form is ``FusedMegaMoEPlan`` / ``FusedMegaMoE`` (or
+``TritonMegaMoEPlan(..., buffer=..., single_kernel=True)``), which launches the
+whole distributed forward as one mixed Cube/Vector kernel.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ from __future__ import annotations
 from .modules.combine import CombineModule
 from .modules.dispatch import DispatchModule
 from .modules.finalize import FinalizeModule
+from .modules.fused import FusedMegaMoEPlan
 from .modules.gmm2 import Gmm2Module
 from .modules.gmm_swiglu_quant import GmmSwigluQuantModule
 from .modules.input_quant import InputQuantModule
@@ -24,7 +28,9 @@ class TritonMegaMoEPlan:
 
     Without ``buffer`` this is the M1 single-card fused shared W8A8 plan.
     With ``buffer`` (a :class:`TritonSymmBuffer`) it runs the M2 distributed
-    debug pipeline over routed + optional shared experts.
+    debug pipeline over routed + optional shared experts by default; pass
+    ``single_kernel=True`` (or use :class:`FusedMegaMoEPlan`) for the single
+    fused kernel M2.5 path.
     """
 
     def __init__(
@@ -36,10 +42,22 @@ class TritonMegaMoEPlan:
         activation_clamp=_UNSET,
         *,
         buffer=None,
+        single_kernel=False,
     ):
         self.cfg = cfg
         self.buffer = buffer
         self._distributed = buffer is not None
+        self._single_kernel = bool(single_kernel and buffer is not None)
+        if self._single_kernel:
+            resolved_clamp = cfg.activation_clamp if activation_clamp is _UNSET else activation_clamp
+            self.activation_clamp = resolved_clamp
+            self._fused_plan = FusedMegaMoEPlan(
+                cfg,
+                weights,
+                buffer=buffer,
+                activation_clamp=resolved_clamp,
+            )
+            return
         if not self._distributed:
             if weights is not None:
                 if not getattr(weights, "has_shared", False):
@@ -314,6 +332,17 @@ class TritonMegaMoEPlan:
                 raise ValueError("distributed plan already owns prepared weights")
             if shared_out is not None:
                 raise ValueError("distributed plan allocates its own shared_out")
+            if self._single_kernel:
+                resolved_clamp = self.activation_clamp if activation_clamp is _UNSET else activation_clamp
+                return self._fused_plan.forward(
+                    x,
+                    x_sf,
+                    out=out,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                    cumulative_stats=cumulative_stats,
+                    activation_clamp=resolved_clamp,
+                )
             return self._forward_distributed(
                 x,
                 x_sf,
@@ -353,4 +382,4 @@ class TritonMegaMoEPlan:
 
 # Clearer aliases for the current milestones.
 SharedMegaMoEPlan = TritonMegaMoEPlan
-FusedMegaMoE = TritonMegaMoEPlan
+FusedMegaMoE = FusedMegaMoEPlan

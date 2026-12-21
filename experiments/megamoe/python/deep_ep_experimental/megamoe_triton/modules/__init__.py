@@ -4,6 +4,7 @@
 from .combine import CombineModule, CombineResult
 from .dispatch import DispatchModule, DispatchResult
 from .finalize import FinalizeModule
+from .fused import FusedMegaMoEPlan
 from .gmm2 import Gmm2Module, gmm2
 from .gmm_swiglu_quant import GmmSwigluQuantModule, gmm_swiglu_quant
 from .input_quant import InputQuantModule, input_quant
@@ -16,6 +17,7 @@ __all__ = [
     "DispatchModule",
     "DispatchResult",
     "FinalizeModule",
+    "FusedMegaMoEPlan",
     "Gmm2Module",
     "GmmSwigluQuantModule",
     "InputQuantModule",
