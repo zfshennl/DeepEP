@@ -13,6 +13,14 @@ from dataclasses import dataclass
 
 from deep_ep_experimental.megamoe.numerics import normalize_clamp
 
+SHMEM_PAGE_SIZE = 2 * 1024 * 1024
+ACLSHMEM_MAX_LOCAL_SIZE = 40 * 1024 * 1024 * 1024
+LOCAL_HBM_BUDGET_BYTES = 40 * 1024 * 1024 * 1024
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return -(-int(value) // int(alignment)) * int(alignment)
+
 
 def _require_int(name: str, value: int, minimum: int | None = None, maximum: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
@@ -125,6 +133,181 @@ class TritonPlanConfig:
     def validate_shared_batch(self, batch: int) -> int:
         _require_int("B", batch, 0, self.B_cap)
         return batch
+
+    def capacity_report(
+        self,
+        batch_capacity: int | None = None,
+        *,
+        symmetric_budget_bytes: int = ACLSHMEM_MAX_LOCAL_SIZE,
+        local_budget_bytes: int = LOCAL_HBM_BUDGET_BYTES,
+    ) -> dict[str, object]:
+        """Exact symmetric/local capacity estimate for the fused plan.
+
+        ``B_cap`` follows the plan contract ``Rmax = P * B_cap * min(K, L)``.
+        Symmetric buffers are page-rounded exactly like ``TritonSymmBuffer``;
+        local buffers mirror the fused plan's GM workspaces, metadata tables
+        and prepared weight copies so oversized target shapes fail before any
+        NPU allocation or launch.
+        """
+        b_cap = self.B_cap if batch_capacity is None else batch_capacity
+        _require_int("B_cap", b_cap, 1, 65536)
+        symmetric_budget_bytes = int(symmetric_budget_bytes)
+        local_budget_bytes = int(local_budget_bytes)
+        if symmetric_budget_bytes < 1 or local_budget_bytes < 1:
+            raise ValueError("capacity budgets must be positive")
+
+        p, local, h, inter, k, s = (
+            int(self.P),
+            int(self.L),
+            int(self.H),
+            int(self.I),
+            int(self.K),
+            int(self.S),
+        )
+        e = int(self.num_experts)
+        if e != p * local:
+            raise ValueError("capacity planning requires E == P * L")
+        max_slots = b_cap * k
+        max_recv_rows = p * b_cap * min(k, local)
+        returned_rows = b_cap * k
+        inter_s = int(self.shared_intermediate)
+        inter_s_pad = _align_up(inter_s, 64)
+
+        symmetric = {
+            "count_matrix_bytes": p * p * local * 8,
+            "recv_x_bytes": max_recv_rows * h,
+            "recv_sf_bytes": max_recv_rows * (h // 32),
+            "recv_w_bytes": max_recv_rows * 4,
+            "returned_bytes": returned_rows * h * 2,
+            "flags_bytes": 3 * p * 16 * 4,  # NUM_STAGES * P slots * 16 int32
+        }
+        symmetric_required = sum(symmetric.values())
+        symmetric_heap = _align_up(symmetric_required + 4 * SHMEM_PAGE_SIZE, SHMEM_PAGE_SIZE)
+
+        local_workspace = {
+            "packed_x_bytes": max_slots * h,
+            "packed_sf_bytes": max_slots * (h // 32),
+            "packed_w_bytes": max_slots * 4,
+            "x_fp8_ws_bytes": b_cap * h,
+            "x_sf_ws_bytes": b_cap * (h // 32),
+            "gate_up_bytes": max_recv_rows * 2 * inter * 2,
+            "act_fp8_bytes": max_recv_rows * inter,
+            "act_sf_bytes": max_recv_rows * (inter // 32),
+            "gmm2_out_bytes": max_recv_rows * h * 2,
+        }
+        if s > 0:
+            local_workspace.update(
+                {
+                    "shared_gate_up_bytes": s * b_cap * 2 * inter_s * 2,
+                    "shared_act_fp8_bytes": s * b_cap * inter_s_pad,
+                    "shared_act_sf_bytes": s * b_cap * (inter_s_pad // 32),
+                    "shared_out_bytes": s * b_cap * h * 2,
+                }
+            )
+        else:
+            local_workspace.update(
+                {
+                    "shared_gate_up_bytes": 0,
+                    "shared_act_fp8_bytes": 0,
+                    "shared_act_sf_bytes": 0,
+                    "shared_out_bytes": 0,
+                }
+            )
+
+        metadata = {
+            "meta_recv_counts_bytes": p * local * 8,
+            "meta_expert_offsets_bytes": (local + 1) * 8,
+            "meta_source_offsets_bytes": local * p * 8,
+            "meta_bucket_offsets_bytes": p * local * 8,
+            "meta_send_counts_bytes": p * local * 8,
+            "meta_send_dest_offsets_bytes": p * local * 8,
+            "meta_all_bucket_offsets_bytes": p * e * 8,
+            "meta_scatter_map_bytes": max_slots * 8,
+            "meta_route_pos_bytes": max_slots * 8,
+            "meta_bucket_routes_bytes": max_slots * 8,
+            "meta_expert_counts_bytes": local * 8,
+            "meta_scratch_bytes": e * 8,
+        }
+
+        weight_bytes = 0
+        routed_weight_bytes = local * (3 * inter * h + (3 * inter * h) // 32)
+        shared_weight_bytes = 0
+        shared_pad_bytes = 0
+        if s > 0:
+            shared_weight_bytes = s * (3 * inter_s * h + (3 * inter_s * h) // 32)
+            if inter_s_pad != inter_s:
+                # Plan __init__ keeps a zero-padded shared W2 copy for K%64 tails.
+                shared_pad_bytes = s * (
+                    inter_s_pad * h + h * (inter_s_pad // 32)
+                )
+        weight_bytes = routed_weight_bytes + shared_weight_bytes + shared_pad_bytes
+
+        workspace_bytes = sum(local_workspace.values()) + sum(metadata.values())
+        local_total = workspace_bytes + weight_bytes
+        report: dict[str, object] = {
+            "P": p,
+            "L": local,
+            "H": h,
+            "I": inter,
+            "K": k,
+            "S": s,
+            "B_cap": b_cap,
+            "E": e,
+            "I_s": inter_s,
+            "I_s_pad": inter_s_pad,
+            "max_slots": max_slots,
+            "max_recv_rows": max_recv_rows,
+            "returned_rows": returned_rows,
+            **symmetric,
+            "symmetric_required_bytes": symmetric_required,
+            "symmetric_heap_bytes": symmetric_heap,
+            "symmetric_budget_bytes": symmetric_budget_bytes,
+            "symmetric_ok": symmetric_heap <= symmetric_budget_bytes,
+            **local_workspace,
+            **metadata,
+            "routed_weight_bytes": routed_weight_bytes,
+            "shared_weight_bytes": shared_weight_bytes,
+            "shared_pad_weight_bytes": shared_pad_bytes,
+            "weights_bytes": weight_bytes,
+            "workspace_bytes": workspace_bytes,
+            "local_total_bytes": local_total,
+            "local_budget_bytes": local_budget_bytes,
+            "local_ok": local_total <= local_budget_bytes,
+        }
+        report["fits"] = bool(report["symmetric_ok"] and report["local_ok"])
+        return report
+
+    def validate_capacity(
+        self,
+        batch_capacity: int | None = None,
+        *,
+        symmetric_budget_bytes: int = ACLSHMEM_MAX_LOCAL_SIZE,
+        local_budget_bytes: int = LOCAL_HBM_BUDGET_BYTES,
+    ) -> dict[str, object]:
+        """Raise ``ValueError`` when the plan exceeds symmetric/local budgets."""
+        report = self.capacity_report(
+            batch_capacity,
+            symmetric_budget_bytes=symmetric_budget_bytes,
+            local_budget_bytes=local_budget_bytes,
+        )
+        if not report["symmetric_ok"]:
+            raise ValueError(
+                f"symmetric heap requires {report['symmetric_heap_bytes']} bytes "
+                f"({report['symmetric_heap_bytes'] / 2**30:.2f} GiB) for "
+                f"P={report['P']}, L={report['L']}, B_cap={report['B_cap']}, "
+                f"H={report['H']}, exceeds cap {report['symmetric_budget_bytes']} bytes "
+                f"({report['symmetric_budget_bytes'] / 2**30:.0f} GiB); reduce B_cap or use ring staging"
+            )
+        if not report["local_ok"]:
+            raise ValueError(
+                f"local workspace requires {report['local_total_bytes']} bytes "
+                f"({report['local_total_bytes'] / 2**30:.2f} GiB) for "
+                f"P={report['P']}, L={report['L']}, B_cap={report['B_cap']}, "
+                f"H={report['H']}, I={report['I']}, S={report['S']}, "
+                f"exceeds local budget {report['local_budget_bytes']} bytes "
+                f"({report['local_budget_bytes'] / 2**30:.0f} GiB); reduce B_cap or use streaming"
+            )
+        return report
 
     def estimated_shared_workspace_bytes(self, batch: int) -> dict[str, int]:
         """Estimate local buffers needed by the shared W8A8 module."""

@@ -5,7 +5,12 @@ import numpy as np
 import pytest
 import torch
 
-from deep_ep_experimental.megamoe.reference import bf16, make_weights, unpack_weight
+from deep_ep_experimental.megamoe.reference import (
+    bf16,
+    expand_fp4_to_fp8,
+    make_weights,
+    unpack_weight,
+)
 from deep_ep_experimental.megamoe_triton import (
     SharedModule,
     TritonPlanConfig,
@@ -71,6 +76,63 @@ def test_config_validation_and_aliases():
             TritonPlanConfig(**kwargs)
 
 
+def test_capacity_reports_and_target_shape_limits():
+    gib = 2**30
+    ep32 = TritonPlanConfig(
+        P=32, L=13, H=5120, I=2304, K=6, E=416, S=1, B_cap=96,
+        activation_clamp=10.0,
+    )
+    report = ep32.validate_capacity()
+    assert report["max_recv_rows"] == 32 * 96 * min(6, 13)
+    assert report["recv_x_bytes"] == 18432 * 5120
+    assert report["symmetric_required_bytes"] / gib < 0.11
+    assert report["symmetric_heap_bytes"] <= 40 * gib
+    assert report["local_ok"] and report["symmetric_ok"] and report["fits"]
+    # S=1 shared workspace uses the independent I_s padding-safe storage only.
+    assert report["shared_out_bytes"] == 1 * 96 * 5120 * 2
+
+    v4_p16 = TritonPlanConfig(P=16, L=24, H=7168, I=3072, K=6, E=384, S=0, B_cap=4096)
+    r16 = v4_p16.validate_capacity()
+    assert abs(r16["symmetric_required_bytes"] / gib - 3.04) < 0.01
+    assert r16["shared_out_bytes"] == 0 and r16["shared_gate_up_bytes"] == 0
+
+    v4_p32 = TritonPlanConfig(P=32, L=12, H=7168, I=3072, K=6, E=384, S=0, B_cap=4096)
+    r32 = v4_p32.validate_capacity()
+    assert abs(r32["symmetric_required_bytes"] / gib - 5.75) < 0.01
+    assert r32["local_total_bytes"] < 40 * gib
+    v4_p32_s1 = TritonPlanConfig(
+        P=32, L=12, H=7168, I=3072, K=6, E=384, S=1, B_cap=4096
+    )
+    r32s1 = v4_p32_s1.validate_capacity()
+    assert r32s1["fits"] and r32s1["shared_weight_bytes"] > 0
+    assert r32s1["local_total_bytes"] > r32["local_total_bytes"]
+
+    # P32 B16384 v4_pro overflows local budget (gmm2_out alone is 42 GiB);
+    # v4_1 B16384 fits symmetric heap but the full local workspace exceeds it.
+    big_v4 = TritonPlanConfig(P=32, L=12, H=7168, I=3072, K=6, E=384, S=0, B_cap=16384)
+    big_report = big_v4.capacity_report()
+    assert big_report["symmetric_ok"] and not big_report["local_ok"]
+    assert big_report["gmm2_out_bytes"] > 40 * gib
+    with pytest.raises(ValueError, match="local workspace"):
+        big_v4.validate_capacity()
+    big_v41 = TritonPlanConfig(P=32, L=12, H=5120, I=2304, K=6, E=384, S=1, B_cap=16384)
+    big41 = big_v41.capacity_report()
+    assert big41["symmetric_ok"] and not big41["local_ok"]
+    with pytest.raises(ValueError, match="local workspace"):
+        big_v41.validate_capacity()
+
+    # Oversized symmetric heap is rejected independently of local workspace.
+    huge = TritonPlanConfig(P=128, L=12, H=7168, I=3072, K=6, E=1536, S=0, B_cap=8192)
+    huge_report = huge.capacity_report()
+    assert not huge_report["symmetric_ok"]
+    with pytest.raises(ValueError, match="symmetric heap"):
+        huge.validate_capacity()
+
+    # Alternative budgets are honoured for diagnostics.
+    relaxed = big_v41.capacity_report(local_budget_bytes=128 * gib)
+    assert relaxed["local_ok"] and relaxed["fits"]
+
+
 @pytest.mark.parametrize("squeeze", [True, False])
 @pytest.mark.parametrize("scale_kind", ["u8", "i16", "i32"])
 def test_prepare_shared_weights_layout_and_oracle(squeeze, scale_kind):
@@ -131,6 +193,71 @@ def test_prepare_shared_weights_layout_and_oracle(squeeze, scale_kind):
     np.testing.assert_allclose(got_first, ref_first, atol=1e-6)
     a = rng.normal(size=(3, intermediate)).astype(np.float32)
     np.testing.assert_allclose(a @ expected_w2[0].T, a @ unpack_weight((raw2[0][0], raw2[1][0]), fp8=True).T, atol=1e-6)
+
+
+def test_prepare_fp4_expanded_fp8_provider_matches_reference_bytes():
+    hidden, intermediate, routed, shared = 128, 128, 2, 2
+    raw_r1, raw_r2 = make_weights(routed, hidden, intermediate, 5, native_fp8=False)
+    raw_s1, raw_s2 = make_weights(shared, hidden, intermediate, 6, native_fp8=False)
+    prepared = prepare_weights_triton(
+        (torch.from_numpy(raw_r1[0]), torch.from_numpy(raw_r1[1])),
+        (torch.from_numpy(raw_r2[0]), torch.from_numpy(raw_r2[1])),
+        (torch.from_numpy(raw_s1[0]), torch.from_numpy(raw_s1[1])),
+        (torch.from_numpy(raw_s2[0]), torch.from_numpy(raw_s2[1])),
+        format="fp4_expanded_fp8",
+    )
+    assert prepared.format == "fp4_expanded_fp8"
+    assert prepared.has_routed and prepared.has_shared
+    pairs = [
+        (raw_r1, prepared.w1_data, prepared.w1_scale, routed, hidden, 2 * intermediate),
+        (raw_r2, prepared.w2_data, prepared.w2_scale, routed, intermediate, hidden),
+        (raw_s1, prepared.shared_w1_data, prepared.shared_w1_scale, shared, hidden, 2 * intermediate),
+        (raw_s2, prepared.shared_w2_data, prepared.shared_w2_scale, shared, hidden, intermediate),
+    ]
+    for raw, data, scale, experts, k_dim, n_dim in pairs:
+        expanded_data, expanded_scale = expand_fp4_to_fp8(raw)
+        assert tuple(data.shape) == (experts, k_dim, n_dim)
+        assert tuple(scale.shape) == (experts, n_dim, k_dim // 32)
+        np.testing.assert_array_equal(
+            data.view(torch.uint8).numpy(),
+            np.ascontiguousarray(expanded_data.transpose(0, 2, 1)),
+        )
+        np.testing.assert_array_equal(
+            scale.numpy(), expanded_scale.reshape(experts, n_dim, k_dim // 32)
+        )
+        got_deq = unpack_weight(
+            (
+                data.view(torch.uint8).numpy().transpose(0, 2, 1),
+                scale.numpy().reshape(experts, n_dim, k_dim // 64, 2),
+            ),
+            fp8=True,
+        )
+        ref_deq = unpack_weight(raw, fp8=False)
+        np.testing.assert_array_equal(got_deq, ref_deq)
+
+    # 2D packed shared single-expert form is normalized to S=1.
+    two_d = prepare_weights_triton(
+        shared_l1_weights=(torch.from_numpy(raw_s1[0][0].copy()), torch.from_numpy(raw_s1[1][0].copy())),
+        shared_l2_weights=(torch.from_numpy(raw_s2[0][0].copy()), torch.from_numpy(raw_s2[1][0].copy())),
+        format="fp4_expanded_fp8",
+    )
+    assert tuple(two_d.shared_w1_data.shape) == (1, hidden, 2 * intermediate)
+    np.testing.assert_array_equal(
+        two_d.shared_w1_data.view(torch.uint8).numpy()[0],
+        np.ascontiguousarray(expand_fp4_to_fp8((raw_s1[0][0], raw_s1[1][0]))[0].transpose(1, 0)),
+    )
+    with pytest.raises(TypeError):
+        prepare_weights_triton(
+            shared_l1_weights=(
+                torch.zeros((2 * intermediate, hidden), dtype=torch.float8_e4m3fn),
+                torch.zeros((2 * intermediate, hidden // 32), dtype=torch.uint8),
+            ),
+            shared_l2_weights=(
+                torch.zeros((hidden, intermediate), dtype=torch.float8_e4m3fn),
+                torch.zeros((hidden, intermediate // 32), dtype=torch.uint8),
+            ),
+            format="fp4_expanded_fp8",
+        )
 
 
 def test_prepare_routed_and_shared_together_and_unpacking():
@@ -199,12 +326,6 @@ def test_prepare_weights_rejects_bad_shapes_and_formats():
     for kwargs in cases:
         with pytest.raises((ValueError, TypeError)):
             prepare_weights_triton(**kwargs)
-    with pytest.raises(NotImplementedError):
-        prepare_weights_triton(
-            shared_l1_weights=(valid_w, valid_s),
-            shared_l2_weights=(valid_w2, valid_s2),
-            format="fp4_expanded_fp8",
-        )
     with pytest.raises(ValueError):
         prepare_weights_triton(shared_l1_weights=(valid_w, valid_s), shared_l2_weights=(valid_w2, valid_s2), format="bad")
     with pytest.raises(ValueError):
