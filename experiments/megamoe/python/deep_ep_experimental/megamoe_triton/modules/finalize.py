@@ -4,7 +4,9 @@
 The routed and shared contributions are accumulated in FP32 and converted to
 BF16 once at the end.  For type-0 routing weights, each routed row is scaled
 in FP32 before addition; type-1 weights were already applied before activation
-quantization in GMM1 and are not applied again.
+quantization in GMM1 and are not applied again.  ``routed_scaling_factor``
+scales only the routed sum (never the shared-expert contribution); callers may
+equally fold it into ``topk_weights`` and keep the factor at 1.0.
 """
 
 from __future__ import annotations
@@ -12,8 +14,10 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from deep_ep_experimental.megamoe.numerics import normalize_routed_scaling_factor
 
-@triton.jit(do_not_specialize=["B", "H", "K", "S", "L"])
+
+@triton.jit(do_not_specialize=["B", "H", "K", "S", "L", "routed_scale"])
 def _finalize_kernel(
     returned,
     scatter_map,
@@ -27,9 +31,11 @@ def _finalize_kernel(
     K,
     S,
     L,
+    routed_scale,
     HAS_RETURNED: tl.constexpr,
     HAS_SHARED: tl.constexpr,
     TOPK_WEIGHTS_TYPE: tl.constexpr,
+    SCALE_ROUTED: tl.constexpr,
     ADD_STATS: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -51,6 +57,8 @@ def _finalize_kernel(
                 weight = tl.load(topk_weights + b64 * K + k).to(tl.float32)
                 val = val * weight
             acc += val
+        if SCALE_ROUTED:
+            acc = acc * routed_scale
     if HAS_SHARED:
         for s in range(0, S):
             s64 = s.to(tl.int64)
@@ -73,13 +81,23 @@ def _finalize_kernel(
 
 
 class FinalizeModule:
-    def __init__(self, cfg=None, topk_weights_type: int | None = None):
+    def __init__(
+        self,
+        cfg=None,
+        topk_weights_type: int | None = None,
+        routed_scaling_factor: float | None = None,
+    ):
         self.cfg = cfg
         if topk_weights_type is None:
             topk_weights_type = getattr(cfg, "topk_weights_type", 0) if cfg is not None else 0
         if topk_weights_type not in (0, 1):
             raise ValueError("topk_weights_type must be 0 or 1")
         self.topk_weights_type = int(topk_weights_type)
+        if routed_scaling_factor is None:
+            routed_scaling_factor = (
+                getattr(cfg, "routed_scaling_factor", 1.0) if cfg is not None else 1.0
+            )
+        self.routed_scaling_factor = normalize_routed_scaling_factor(routed_scaling_factor)
 
     def run(
         self,
@@ -92,6 +110,7 @@ class FinalizeModule:
         cumulative_stats=None,
         counts=None,
         topk_weights_type=None,
+        routed_scaling_factor=None,
         validate: bool = True,
     ):
         import torch
@@ -100,6 +119,9 @@ class FinalizeModule:
             topk_weights_type = self.topk_weights_type
         if topk_weights_type not in (0, 1):
             raise ValueError("topk_weights_type must be 0 or 1")
+        if routed_scaling_factor is None:
+            routed_scaling_factor = self.routed_scaling_factor
+        routed_scale = normalize_routed_scaling_factor(routed_scaling_factor)
         has_returned = returned is not None
         has_shared = shared_out is not None
         if not has_returned and not has_shared:
@@ -230,9 +252,11 @@ class FinalizeModule:
             int(topk_weights.shape[1]) if has_returned else 0,
             s_count,
             l_count,
+            routed_scale,
             HAS_RETURNED=has_returned,
             HAS_SHARED=has_shared,
             TOPK_WEIGHTS_TYPE=int(topk_weights_type),
+            SCALE_ROUTED=bool(routed_scale != 1.0),
             ADD_STATS=add_stats,
             BLOCK_H=block_h,
         )

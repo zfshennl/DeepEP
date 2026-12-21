@@ -12,6 +12,8 @@ from deep_ep_experimental.megamoe.reference import (
     unpack_weight,
 )
 from deep_ep_experimental.megamoe_triton import (
+    FinalizeModule,
+    PreparedWeights,
     SharedModule,
     TritonPlanConfig,
     build_count_matrix,
@@ -55,6 +57,9 @@ def test_config_validation_and_aliases():
     assert TritonPlanConfig(H=1024, S=0).num_shared_experts == 0
     assert TritonPlanConfig(H=1024, S=1, activation_clamp=0).clamp_limit == 0.0
     assert TritonPlanConfig(E=8, P=4, L=2, H=1024).num_experts == 8
+    scaled = TritonPlanConfig(H=1024, routed_scaling_factor=1.5)
+    assert scaled.routed_scaling_factor == 1.5
+    assert TritonPlanConfig(H=1024).routed_scaling_factor == 1.0
 
     invalid = [
         dict(P=0, H=1024),
@@ -70,10 +75,78 @@ def test_config_validation_and_aliases():
         dict(H=1024, activation_clamp=-1.0),
         dict(H=1024, activation_clamp=float("nan")),
         dict(H=1024, topk_weights_type=2),
+        dict(H=1024, routed_scaling_factor=-0.1),
+        dict(H=1024, routed_scaling_factor=float("nan")),
+        dict(H=1024, routed_scaling_factor=float("inf")),
+        dict(H=1024, routed_scaling_factor=True),
     ]
     for kwargs in invalid:
         with pytest.raises((ValueError, TypeError)):
             TritonPlanConfig(**kwargs)
+
+
+def test_dsv41_config_and_target_plans():
+    import json
+    from pathlib import Path
+
+    config_path = (
+        Path(__file__).resolve().parents[1]
+        / "python/deep_ep_experimental/megamoe/configs/deepseek_v4_1.json"
+    )
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    model = config["model"]
+    assert model == {
+        "hidden": 5120,
+        "intermediate_hidden": 2304,
+        "num_experts": 384,
+        "num_topk": 6,
+        "num_shared_experts": 1,
+    }
+    assert config["activation_clamp"] == 10
+    assert model.get("topk_weights_type", 0) == 0
+
+    base = dict(
+        H=model["hidden"],
+        I=model["intermediate_hidden"],
+        K=model["num_topk"],
+        E=model["num_experts"],
+        S=model["num_shared_experts"],
+        shared_intermediate_hidden=model["intermediate_hidden"],
+        activation_clamp=config["activation_clamp"],
+    )
+    ep32 = TritonPlanConfig(
+        P=32, L=12, B_cap=4096, routed_scaling_factor=1.5, **base
+    )
+    assert ep32.activation_clamp == 10
+    assert ep32.topk_weights_type == 0
+    assert ep32.routed_scaling_factor == 1.5
+    assert ep32.validate_capacity()["fits"]
+    ep16 = TritonPlanConfig(P=16, L=24, B_cap=4096, **base)
+    assert ep16.validate_capacity()["fits"]
+
+    # Optional DSpark draft MoE geometry (E=128, K=3) reuses the same operator.
+    dspark = TritonPlanConfig(
+        P=16, L=8, E=128, K=3, B_cap=4096, **{
+            k: v for k, v in base.items() if k not in ("K", "E")
+        },
+    )
+    assert dspark.num_experts == 128 and dspark.K == 3
+    assert dspark.validate_capacity()["fits"]
+
+
+def test_finalize_routed_scaling_factor_contract():
+    cfg = TritonPlanConfig(
+        H=64, I=128, S=1, activation_clamp=10.0, routed_scaling_factor=1.5
+    )
+    module = FinalizeModule(cfg)
+    assert module.topk_weights_type == 0
+    assert module.routed_scaling_factor == 1.5
+    assert FinalizeModule(cfg, routed_scaling_factor=1.0).routed_scaling_factor == 1.0
+    for bad in (-1.0, float("nan"), float("inf"), True, "bad"):
+        with pytest.raises((ValueError, TypeError)):
+            FinalizeModule(routed_scaling_factor=bad)
+    with pytest.raises((ValueError, TypeError)):
+        module.run(routed_scaling_factor=-1.0)
 
 
 def test_capacity_reports_and_target_shape_limits():
@@ -258,6 +331,106 @@ def test_prepare_fp4_expanded_fp8_provider_matches_reference_bytes():
             ),
             format="fp4_expanded_fp8",
         )
+
+
+def test_prepare_mixed_routed_fp4_shared_fp8():
+    hidden, intermediate, routed, shared = 256, 128, 2, 1
+    raw_r1, raw_r2 = make_weights(routed, hidden, intermediate, 91, native_fp8=False)
+    raw_s1, raw_s2 = make_weights(shared, hidden, intermediate, 92, native_fp8=True)
+    kwargs = dict(
+        l1_weights=(torch.from_numpy(raw_r1[0].copy()), torch.from_numpy(raw_r1[1].copy())),
+        l2_weights=(torch.from_numpy(raw_r2[0].copy()), torch.from_numpy(raw_r2[1].copy())),
+        shared_l1_weights=(torch.from_numpy(raw_s1[0].copy()), torch.from_numpy(raw_s1[1].copy())),
+        shared_l2_weights=(torch.from_numpy(raw_s2[0].copy()), torch.from_numpy(raw_s2[1].copy())),
+    )
+    prepared = prepare_weights_triton(
+        **kwargs,
+        routed_format="fp4_expanded_fp8",
+        shared_format="fp8",
+    )
+    assert prepared.format == "mixed"
+    assert prepared.routed_format == "fp4_expanded_fp8"
+    assert prepared.shared_format == "fp8"
+    assert prepared.is_mixed and prepared.has_routed and prepared.has_shared
+    assert prepared.validate() is prepared
+    assert prepared.w1_data.dtype == torch.float8_e4m3fn
+    assert prepared.shared_w1_data.dtype == torch.float8_e4m3fn
+
+    exp_r1, _ = expand_fp4_to_fp8(raw_r1)
+    exp_r2, _ = expand_fp4_to_fp8(raw_r2)
+    np.testing.assert_array_equal(
+        prepared.w1_data.view(torch.uint8).numpy(),
+        np.ascontiguousarray(exp_r1.transpose(0, 2, 1)),
+    )
+    np.testing.assert_array_equal(
+        prepared.w2_data.view(torch.uint8).numpy(),
+        np.ascontiguousarray(exp_r2.transpose(0, 2, 1)),
+    )
+    np.testing.assert_array_equal(
+        prepared.shared_w1_data.view(torch.uint8).numpy(),
+        np.ascontiguousarray(raw_s1[0].transpose(0, 2, 1)),
+    )
+    np.testing.assert_array_equal(
+        prepared.shared_w2_data.view(torch.uint8).numpy(),
+        np.ascontiguousarray(raw_s2[0].transpose(0, 2, 1)),
+    )
+
+    # A single base format plus a shared override is equivalent.
+    prepared2 = prepare_weights_triton(
+        **kwargs, format="fp4_expanded_fp8", shared_format="fp8"
+    )
+    assert prepared2.routed_format == "fp4_expanded_fp8"
+    assert prepared2.shared_format == "fp8"
+    assert prepared2.format == "mixed"
+
+    # Helpers that reconstruct with only the aggregate format remain valid.
+    fields = {
+        name: getattr(prepared, name)
+        for name in (
+            "w1_data", "w1_scale", "w2_data", "w2_scale",
+            "shared_w1_data", "shared_w1_scale", "shared_w2_data", "shared_w2_scale",
+        )
+    }
+    PreparedWeights(format=prepared.format, **fields).validate()
+    with pytest.raises(ValueError):
+        prepare_weights_triton(**kwargs, routed_format="bad", shared_format="fp8")
+
+
+def test_prepare_dsv41_mixed_target_scale_layout():
+    hidden, intermediate = 5120, 2304
+    routed1 = (
+        torch.zeros((1, 2 * intermediate, hidden // 2), dtype=torch.uint8),
+        torch.zeros((1, 2 * intermediate, hidden // 32), dtype=torch.uint8),
+    )
+    routed2 = (
+        torch.zeros((1, hidden, intermediate // 2), dtype=torch.uint8),
+        torch.zeros((1, hidden, intermediate // 32), dtype=torch.uint8),
+    )
+    shared1 = (
+        torch.zeros((2 * intermediate, hidden), dtype=torch.uint8),
+        torch.zeros((2 * intermediate, hidden // 32), dtype=torch.uint8),
+    )
+    shared2 = (
+        torch.zeros((hidden, intermediate), dtype=torch.uint8),
+        torch.zeros((hidden, intermediate // 32), dtype=torch.uint8),
+    )
+    prepared = prepare_weights_triton(
+        routed1,
+        routed2,
+        shared1,
+        shared2,
+        routed_format="fp4_expanded_fp8",
+        shared_format="fp8",
+    )
+    assert tuple(prepared.w1_data.shape) == (1, hidden, 2 * intermediate)
+    assert tuple(prepared.w2_data.shape) == (1, intermediate, hidden)
+    assert tuple(prepared.shared_w1_data.shape) == (1, hidden, 2 * intermediate)
+    assert tuple(prepared.shared_w2_data.shape) == (1, intermediate, hidden)
+    assert tuple(prepared.w1_scale.shape) == (1, 2 * intermediate, hidden // 32)
+    assert tuple(prepared.w2_scale.shape) == (1, hidden, intermediate // 32)
+    assert tuple(prepared.shared_w1_scale.shape) == (1, 2 * intermediate, hidden // 32)
+    assert tuple(prepared.shared_w2_scale.shape) == (1, hidden, intermediate // 32)
+    assert hidden // 32 == 160 and intermediate // 32 == 72
 
 
 def test_prepare_routed_and_shared_together_and_unpacking():

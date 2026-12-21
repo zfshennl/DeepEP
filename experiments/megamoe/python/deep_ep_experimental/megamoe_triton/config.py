@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from deep_ep_experimental.megamoe.numerics import normalize_clamp
+from deep_ep_experimental.megamoe.numerics import (
+    normalize_clamp,
+    normalize_routed_scaling_factor,
+)
 
 SHMEM_PAGE_SIZE = 2 * 1024 * 1024
 ACLSHMEM_MAX_LOCAL_SIZE = 40 * 1024 * 1024 * 1024
@@ -54,6 +57,7 @@ class TritonPlanConfig:
     shared_intermediate_hidden: int | None = None
     activation_clamp: float | None = None
     topk_weights_type: int = 0
+    routed_scaling_factor: float = 1.0
 
     def __post_init__(self):
         _require_int("P", self.P, 1)
@@ -89,6 +93,11 @@ class TritonPlanConfig:
             normalize_clamp(self.activation_clamp)
         except (TypeError, ValueError) as error:
             raise ValueError(f"invalid activation_clamp: {error}") from error
+        try:
+            scale = normalize_routed_scaling_factor(self.routed_scaling_factor)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"invalid routed_scaling_factor: {error}") from error
+        object.__setattr__(self, "routed_scaling_factor", scale)
 
     @property
     def hidden(self) -> int:
