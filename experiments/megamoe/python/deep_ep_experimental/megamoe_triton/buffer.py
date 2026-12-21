@@ -23,7 +23,12 @@ import os
 import triton
 import triton.language as tl
 
-from .config import ACLSHMEM_MAX_LOCAL_SIZE, MAX_SHARED_EXPERTS, TritonPlanConfig
+from .config import (
+    ACLSHMEM_MAX_LOCAL_SIZE,
+    MAX_SHARED_EXPERTS,
+    PIPE_EXTRA_SLOTS,
+    TritonPlanConfig,
+)
 
 # One 64-byte cache-line slot per signal.  int32 matches the verified
 # Ascend950 ``dl.notify`` / ``dl.wait`` path in the tutorials.
@@ -117,7 +122,18 @@ class TritonSymmBuffer:
             ("recv_w", (self.max_recv_rows,), torch.float32),
             ("returned", (self.returned_rows, self.hidden), torch.bfloat16),
             ("flags", (flag_elements,), flag_dtype),
-            ("pipe_flags", ((2 * self.max_mblocks + self.max_shared_mblocks + 1) * SIGNAL_STRIDE,), flag_dtype),
+            (
+                "pipe_flags",
+                (
+                    (
+                        2 * self.max_mblocks
+                        + self.max_shared_mblocks
+                        + PIPE_EXTRA_SLOTS
+                    )
+                    * SIGNAL_STRIDE,
+                ),
+                flag_dtype,
+            ),
         ]
         required = sum(_nbytes(shape, dtype) for _, shape, dtype in shapes)
         report = cfg.capacity_report()
