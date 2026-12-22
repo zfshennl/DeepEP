@@ -8,6 +8,7 @@ are modeled; this is not a bitwise emulator of Cube accumulation or exp.
 """
 
 import numpy as np
+from .numerics import normalize_clamp
 
 FP4 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float32)
 _code = np.arange(127)
@@ -59,54 +60,109 @@ def dequantize_input(codes, scales):
     return fp8_decode(codes) * np.repeat(scale, 32, axis=-1)
 
 
-def unpack_weight(pair, *, weight_bits=4):
+def _fp4_to_fp8_codes(packed):
+    lut = fp8_encode(FP4)
+    codes = np.empty((*packed.shape[:-1], packed.shape[-1] * 2), dtype=np.uint8)
+    codes[..., ::2], codes[..., 1::2] = lut[packed & 15], lut[packed >> 4]
+    return codes
+
+
+def fp4_to_fp8(packed):
+    """Represent the same finite FP4 values as E4M3 bytes using the original E8M0 scales."""
+    packed = np.asarray(packed, dtype=np.uint8)
+    return _fp4_to_fp8_codes(packed)
+
+
+def expand_fp4_to_fp8(pair):
+    """Exact offline E2M1 -> E4M3 conversion, preserving MX scale bytes.
+
+    This is used only for benchmark fixture preparation, never in forward.
+    The native shared API accepts arbitrary finite FP8 E4M3 values.
+    """
+    packed, scales = pair
+    return _fp4_to_fp8_codes(np.asarray(packed, dtype=np.uint8)), np.asarray(scales, dtype=np.uint8).copy()
+
+
+def unpack_weight(pair, *, weight_bits=None, fp8=None):
+    """Unpack FP4 (4-bit) or FP8 (8-bit) weights and apply E8M0 scales.
+
+    Accepts both the legacy ``weight_bits=4|8`` keyword (main/reference API) and
+    the ``fp8=bool`` keyword used by the newer roce-support API.
+    """
+    if weight_bits is not None and weight_bits not in (4, 8):
+        raise ValueError("weight_bits must be 4 or 8")
+    if fp8 is not None:
+        if weight_bits is not None and weight_bits != (8 if fp8 else 4):
+            raise ValueError("weight_bits and fp8 disagree")
+        bits = 8 if fp8 else 4
+    else:
+        bits = 4 if weight_bits is None else weight_bits
     packed, scales = pair
     packed = np.asarray(packed, dtype=np.uint8)
-    if weight_bits == 4:
+    if bits == 4:
         values = np.empty((*packed.shape[:-1], packed.shape[-1] * 2), dtype=np.float32)
         values[..., ::2], values[..., 1::2] = FP4[packed & 15], FP4[packed >> 4]
-    elif weight_bits == 8:
-        values = fp8_decode(packed)
     else:
-        raise ValueError("weight_bits must be 4 or 8")
+        values = fp8_decode(packed)
     shape = (*values.shape[:-1], values.shape[-1] // 32)
     scale = np.exp2(np.asarray(scales, dtype=np.int16).reshape(shape) - 127).astype(np.float32)
     return values * np.repeat(scale, 32, axis=-1)
 
 
-def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
-    """Generate FP4 routed or FP8 shared weights and non-uniform E8M0 scales off the hot path."""
-    if weight_bits not in (4, 8):
+def make_weights(experts, hidden, intermediate, seed, *, weight_bits=None, native_fp8=None):
+    """Generate FP4 routed or FP8 shared weights and non-uniform E8M0 scales off the hot path.
+
+    Supports both the legacy ``weight_bits=4|8`` keyword and the newer
+    ``native_fp8=bool`` keyword.
+    """
+    if weight_bits is not None and weight_bits not in (4, 8):
         raise ValueError("weight_bits must be 4 or 8")
+    native = False
+    if native_fp8 is not None:
+        native = bool(native_fp8)
+        if weight_bits is not None and (weight_bits == 8) != native:
+            raise ValueError("weight_bits and native_fp8 disagree")
+    elif weight_bits is not None:
+        native = weight_bits == 8
     rng = np.random.default_rng(seed)
     result = []
     for n, k in ((2 * intermediate, hidden), (hidden, intermediate)):
-        if weight_bits == 4:
-            packed = rng.integers(0, 256, (experts, n, k // 2), dtype=np.uint8)
+        if native:
+            if native_fp8 is not None:
+                packed = rng.integers(48, 80, (experts, n, k), dtype=np.uint8)
+                packed |= rng.integers(0, 2, packed.shape, dtype=np.uint8) << 7
+            else:
+                # 含FP4无法表示的FP8值，防止Golden只覆盖FP4展开的退化子集。
+                packed = fp8_encode(rng.uniform(-6, 6, (experts, n, k)).astype(np.float32))
         else:
-            # 含FP4无法表示的FP8值，防止Golden只覆盖FP4展开的退化子集。
-            packed = fp8_encode(rng.uniform(-6, 6, (experts, n, k)).astype(np.float32))
+            packed = rng.integers(0, 256, (experts, n, k // 2), dtype=np.uint8)
         exponent = int(np.floor(-0.5 * np.log2(k))) - 2
         scales = rng.integers(127 + exponent - 1, 127 + exponent + 2, (experts, n, k // 64, 2), dtype=np.uint8)
         result.append((packed, scales))
     return tuple(result)
 
 
-def expert_forward(x, w1, w2):
+def expert_forward(x, w1, w2, activation_clamp=None, route_weights=None):
     first = bf16(x @ w1.T)
     gate, up = np.split(first, 2, axis=-1)
-    activated = bf16(gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up)
+    limit = normalize_clamp(activation_clamp)
+    gate = np.minimum(gate, limit)
+    up = np.clip(up, -limit, limit)
+    activated = gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up
+    if route_weights is not None:
+        activated = activated * np.asarray(route_weights, dtype=np.float32)[:, None]
+    activated = bf16(activated)
     quantized = dequantize_input(*quantize_input(activated))
     return bf16(quantized @ w2.T)
 
 
-def local_reference(x, indices, weights, l1, l2, first_expert):
+def local_reference(x, indices, weights, l1, l2, first_expert, activation_clamp=None):
     """One rank's contribution to one source rank. l1/l2 contain local experts only."""
     result = np.zeros_like(x, dtype=np.float32)
     for local in range(len(l1)):
         token, slot = np.where(indices == first_expert + local)
         if token.size:
-            contribution = expert_forward(x[token], l1[local], l2[local])
+            contribution = expert_forward(x[token], l1[local], l2[local], activation_clamp)
             np.add.at(result, token, contribution * weights[token, slot, None])
     return result
 

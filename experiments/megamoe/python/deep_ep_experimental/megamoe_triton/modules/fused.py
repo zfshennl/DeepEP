@@ -608,9 +608,6 @@ def _fused_dispatch_send(
     MAX_W_ELEMS: tl.constexpr,
 ):
     sf_cols = H // 32
-    BH: tl.constexpr = 256
-    BSF: tl.constexpr = 64
-    ROW_CHUNK: tl.constexpr = 16
     recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
     packed_x_u8 = packed_x.to(tl.pointer_type(tl.uint8))
     for dst in range(pid, P, GRID):
@@ -632,7 +629,6 @@ def _fused_dispatch_send(
                 )
                 chain = dl.consume_token(chain, tok_pack)
         p_x_u8 = dl.consume_token(packed_x_u8, chain)
-        p_x = p_x_u8.to(tl.pointer_type(tl.float8e4nv))
         p_sf = dl.consume_token(packed_sf, chain)
         p_w = dl.consume_token(packed_w, chain)
         s_cnt = dl.consume_token(send_counts, chain)
