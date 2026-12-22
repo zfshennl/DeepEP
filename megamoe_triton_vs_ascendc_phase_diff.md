@@ -1,0 +1,355 @@
+# MegaMoE Triton W8A8 共享专家实现 vs AscendC 差异分析
+
+> 对象：`experiments/megamoe/python/deep_ep_experimental/megamoe_triton/modules/fused.py`
+>
+> 主参考：AscendC URMA W8A8 共享专家路径（`experiments/megamoe/csrc/kernels/mega_moe_urma/stage/mega_moe_shared_expert.hpp` + `mega_moe_urma/mega_moe_urma.hpp::ProcessShared`）；同时标注 MTE A8W8 wave 路径（`mega_moe/mega_moe_wave_a8w8.hpp` / `mega_moe/mega_moe_arch35.hpp`）的差别。
+>
+> 术语统一：
+> `SharedGmm1` → `SharedActivation` → `SharedGmm2` → `SharedAdd`（Triton 中在 `Finalize` 内；AscendC 中融合进 `Reduce`/`Unpermute`）
+> `RoutedGmm1` → `RoutedActivation` → `RoutedGmm2` → `Combine` → `Reduce/Finalize`
+> `gate/up`、`BF16 round`、`MXFP8 quant`、`E8M0 scale`、`M256 group / MBlock`、`TileM/TileN/TileK`、`L1/L0 double buffer`、`UnitFlag`、`FIX drain`。
+
+---
+
+## 1. 结论先行
+
+当前 `fused.py` 与 AscendC 在**数学语义**上基本一致（W8A8 E4M3×E4M3、E8M0、BF16 round、SwiGLU、MXFP8 quant、每共享专家 BF16 输出后 FP32 相加、一次 BF16 写出），但剩余差异主要集中在：
+
+1. **分块粒度差一个量级**：AscendC 共享路径以 `M256 group`、`TileN=256` 为基本单位；`fused.py` 共享路径全部是 `M32`、`TileN=128/64` 的小 tile。
+2. **Phase 边界不同**：`fused.py` 仍有全局 `sync_block_all` 分段（特别是 barrier 1 把 `SharedGmm1` 完成与 `Pack` 启动绑在一起，barrier 5 把所有 `SharedGmm2`/`Combine` 与 `Finalize` 绑在一起）；AscendC 主要靠 per-tile / per-M-block / per-group 的 flag/counter 做细粒度流水，只有启动/收尾的本地 join。
+3. **流水角色与异步完成不同**：
+   - AscendC `SharedGmm1/2` 内部有完整 L1/L0 double buffer、UnitFlag、FIX 异步排空（`TileCompletion` 延迟一个 tile 发布完成）；
+   - `fused.py` 的 `SharedGmm1` 没有 per-tile 完成发布，只靠 barrier 1；`SharedGmm2` 只有 per-MBlock 的 activation-ready 计数，完成靠 barrier 5。
+4. **AIV0/AIV1 分工不同**：AscendC URMA 中 routed 和 shared 的 `Activation` 主要由 **AIV1** 协作轮询推进；`fused.py` 把 `RoutedActivation`、`SharedActivation`、`Gmm2 serialize` 全部串行放在 **AIV0** 上，`AIV1` 只做 `CombineSend`。这导致 `SharedActivation` 会阻塞 routed `CombineSend` 的启动。
+5. **AscendC 特性范围更大**：URMA 的 `ProcessShared` 是独立编译入口且只支持 `S≤1`（MTE 主路径支持 `S>1` 循环）；`fused.py` 单 kernel 内支持 `S≤8`、独立 `I_s`、`I_s%32==0`（不足 64 做 K padding）、`routed_scaling_factor` 等；但 `fused.py` 只支持 W8A8，不覆盖 AscendC 的 BF16 shared / W4A8 shared 变体。
+
+---
+
+## 2. 分块逻辑对比
+
+| 阶段 | `fused.py`（当前） | AscendC URMA W8A8 共享路径 | AscendC MTE A8W8 共享路径（补充） |
+|---|---|---|---|
+| **SharedGmm1** | `BM=32`，`BN=TILE_BN=128`，`BK=TILE_BK_G1`（512/256/128/64 按 host 选择）；任务循环 `(s, nt=N_tiles(I_s,128), mt=M_tiles(B,32))`；每个 tile 一次 K-loop 里加载同一份 `x_tile`，分别对 gate/up 做两个 `tl.dot_scaled`，写 `shared_gate_up [S,B,2I_s]` BF16 | `M = SharedFragment` 的 rows，单个 group 最多 `kComputeTileM=256` 行；`N` 分为两个 `TileN=256` 投影：gate 在 `n=tile*256`，up 在 `n=tile*256 + I_s`；每个 `Compute()` 内 K 维是完整的 `H`，由 CATLASS `MegaMoeBlockMmadMx` 内部按 `L1_TILE_K=256`、`L0_TILE_K=128` 做 L1/L0 double buffer + UnitFlag，输出 BF16 经 FIX 写 GM；每 group 的 tile 数为 `I_s/256`；要求 `I_s % 256 == 0` | `GMM1_TILE_M=256`、`L1_TILE_N=256`；`SharedFp8Projection` 按 plan（沿用通用 GMM 配置）对 `2I_s` 的线性 N 方向切 256 tile；同样走 CATLASS 内部 K pipeline |
+| **SharedActivation** | `BM=32, BN=64` 一个 task 直接整块算完；任务顺序 `(s, mt=M_tiles(B,32), nt=N_tiles(I_s,64))`；输出 `shared_act_fp8 [S,B,I_s_pad]`、`shared_act_sf [S,B,I_s_pad/32]`，其中 `I_s_pad=ceil(I_s/64)*64`；按 `(s,mt)` 的 mblock counter `+1`，需要达到 `cdiv(I_s,64)` | 逻辑 task：`M256 group` 切成 **2 个 M128 slice**，切片粒度 `M128 × N256`；`SharedTaskAt` 得到 `(group, tile, slice)`；实际 epilogue 内部再按 **64 行子块 × N256** 循环 `sub += 64`；输出紧凑 FP8 `[B,I_s]` 与 E8M0 `[B,I_s/32]`；每个 slice 执行完 `AtomicAdd(sharedActivationDone[group], 1)`；GMM1→Activation 依赖是 per-(group,tile) 的 `sharedGmm1Done[groupTile]` | `SharedBlockEpilogue = BlockEpilogueActivationMxQuant<..., TileM=256, TileN=256>`，共享 GMM1 activation 作为 AIC/AIV0 的 shared expert stage 执行；Routed 期间可在 AIV1 上以 `TryRunSharedExpertActivation` 插入执行 |
+| **SharedGmm2** | `BM=32`，`BN=TILE_BN=128`，`BK=TILE_BK_S2`（256/128/64，基于 `I_s_pad` 选择）；K 轴按 `pad_k=I_s_pad` 走 `k_iters=pad_blocks/KG`；每个 `(s,mt)` 等 mblock counter 达到 `cdiv(I_s,64)`；输出 `shared_out [S,B,H]` BF16；tile 按 `(s,mt,nt)` strided 分配，无 per-tile 完成发布 | `M = group rows ≤256`，`TileN=256`（N=H）；K=`I_s`（完整 K 在 block 内流水）；每个 group 在发起任何 N tile 前等待 `sharedActivationDone[group] >= (I_s/256) * ceil(rows/128)`；每个 tile 完成经 `SharedOutputBackend<false>::Complete` 对 `sharedRoutedOutput[group]` 做 `AtomicAdd 1`；`Reduce` 只看该 group 的 `H/256` 个完成计数 | `gmm2TileN = sharedPolicy.gmm2TileN`（W8A8 走 Prefill 通常 256；Decode A8W4 才是 224）；每个 group 的 shared GMM2 tile 完成后写 `sharedExpertGmm2TileCounterPtr`，`Unpermute` 对每个 token 等 `ceil(H/gmm2TileN)` |
+| **RoutedGmm1 / RoutedActivation / RoutedGmm2**（对照影响） | `BM=64`, `BN=128`, `BK_G1/G2`；`RoutedGmm1` 每 tile `sync_block_set(PIPE_EVENT=14)` 给 AIV0；`RoutedActivation` 再把 64×128 拆成 `32×64` 子块，按 mblock 计数 `cdiv(I_R,128)`；`RoutedGmm2` 每 tile 走 `G2_EVENT=13` 给 AIV0 serialize | `kComputeTileM=256`、`kComputeTileN=256`；GMM1 逻辑列 `kGmm1LogicalTileN=128` 与物理 N256 的 gate/up 配对；AIC 与配对 AIV1 之间通过 direct FIX mailbox / `RoutedCompletionConsumer` 消费同一 tile，activation 不落中间 GM flag；每个 group 的 route/activation/GMM2 用 per-M256-group flag | 走 wave 流水：`ProcessGmm1Wave` → `ProcessGmm2Wave` → `ProcessCombineExperts`，由 `mGroupsPerWave` 控制长流水；Dispatch/Combine 与 GMM 交错 |
+| **SharedAdd / Finalize** | `sync_block_all(5)` 后在每个 vector worker 上做 `B * ceil(H/1024)` 个 task：按 `k=0..K-1` 固定顺序 FP32 累加 `returned`（type0 乘权），乘 `routed_scaling_factor`，再 `for s in 0..S-1` FP32 加 `shared_out[s]`，一次 BF16 写出；`pid==0` 更新 `stats` | `ReduceGeneric<S, FuseShared=true>` 将 SharedAdd 融进 Reduce：每个 token 先等自己的 routed 依赖；对 token 所属 M256 group 等 `sharedRoutedOutput[group] == H/256`，然后 `BF16→FP32` 累加 routed，再 `AccumulateSharedBf16` 加 shared，最后一次 `CAST_RINT` BF16 写 y；没有全局 finalize barrier | Unpermute 中 `AccumulateSharedExpertForToken` 按 `(token, sharedExpertIdx)` 等 per-group GMM2 counter 后累加；循环 `sharedExpertIdx in [0,S)`；末次 BF16 输出 |
+| **任务分配 / 负载均衡** | `task_id % GRID == pid` 的简单 round-robin；SharedGmm1 顺序 `(s,nt,mt)`，SharedGmm2/Activation 顺序 `(s,mt,nt)`；没有 AscendC 的 group phase/反向 core residue 旋转 | `FirstOwnedComputeTile(group*count, RoutedOwnerResidue(First, core, cubeCores))`：SharedGmm1 用反向 residue，SharedGmm2 用正向 residue，按 group 起始全局 tile 偏移自然旋转，避免 `gcd(tilesPerGroup, cubeCores)` 共振；每个 tile 通过 `TileCompletion` `pending.AfterSubmit` 延迟发布 FIX drain | Wave 路径用 `PlanNextExpertTokenRangeInWave` / `startBlockIdx_` / `advanceStartBlockIdxForSkippedGmm1` 做 wave 级切分 |
+| **S / I_s / pad / layout** | 单 kernel 支持 `S≤8`；共享权重已预处理成 `[S,K,N]` 和 N-major scale `[S,N,K/32]`；`I_s` 可只需 32 对齐，不足 64 时在 host 阶段生成 `pad_w2` 并在 kernel 内按 `I_s_pad` 算，padded 列 scale 写 0 | URMA `ProcessShared` 对应 `S≤1`；权重原始 ND `[N,K]` 直接按 column-major `[K,N]` 由 CATLASS 加载，scale `[N,ceil(K/64),2]` 直接匹配 SB layout，不做转置；要求 `H%256==0`、`I_s%256==0` | MTE 主路径可循环 `sharedExpertIdx < sharedExpertNum_`（支持多 S）；准备阶段 `PrepareSharedExpertInput` 将 token data+scale 从通信记录拆到独立连续 buffer（双 buffer MTE2/MTE3）；有 `sharedFp8` 专用投影路径 |
+
+---
+
+## 3. 各 Phase 计算过程对比（伪代码）
+
+### 3.1 当前 `fused.py`
+
+```python
+# Phase 0: BF16 input
+if BF16_INPUT:
+    vector_grid: quantize x[B,H] per (8 rows x 64 cols) task
+    sync_block_all(0)
+
+# Phase A: SharedGmm1 overlaps metadata
+if PARALLEL_HISTOGRAM:
+    vector_grid: partial histogram -> hist_partial
+    sync_block_all(2)
+
+parallel:
+  cube:
+    for s in S:
+      for nt in ceil(I_s/128):
+        for mt in ceil(B/32):
+          if task_id % GRID == pid:
+            gate, up = dual_dot_scaled(x[row<B, k:H/BK],
+                                       w1_s[k, gate/up], BK_G1)
+            store BF16 shared_gate_up[s, row, gate/up]
+  vector:
+    if pid==0 & sub==0: metadata count exchange + offsets
+    signal metadata-ready
+    all vector: metadata_tables (all_bucket_offsets, send_dest_offsets)
+                scatter (per-bucket bucket_routes/scatter_map/route_pos)
+sync_block_all(1)       # 全局等待所有 SharedGmm1 + metadata 完成
+
+# Phase B: Pack + zero counters
+vector_grid: pack bucket_routes -> packed_x/sf/w
+             zero all pipe_flags (activation/G2/shared/metadata slots)
+sync_block_all(3)
+
+# Phase C: DispatchSend
+AIV0 of each block:
+  for dst in pid, pid+GRID, ...:
+    remote: putmem_nbi packed_x/sf(/w) -> recv_x/sf(/w); quiet; notify
+    self:   vector copy packed -> recv
+  quiet(MTE); signal_op(local dispatch ready, SET, maxint)
+
+# Phase D: 3 engines
+AIV0:
+  wait local dispatch + peer dispatch (type1 recv_w)
+  for routed tiles in (g, nt, mt) order:
+    sync_block_wait(cube->vector, PIPE_EVENT=14)
+    SwiGLU+BF16 round+MXFP8 quant on 32x64 subtiles
+    quiet MTE; signal_op(mblock_act_counter, ADD)
+  if S>0:
+    for (s, mt=M_tiles(B,32), nt=N_tiles(I_s,64)):
+      # 不等待 SharedGmm1，依赖 barrier 1
+      SwiGLU+quant -> shared_act_fp8/sf (I_s_pad)
+      quiet MTE; signal_op(shared_mblock_counter, ADD)
+  for routed Gmm2 tiles in (g, nt, mt) order:
+    sync_block_wait(cube->vector, G2_EVENT=13)
+    quiet MTE; signal_op(g2_mblock_counter, ADD)
+
+AIV1:
+  for src in pid, pid+GRID, ...:
+    for le:
+      for mt in first_mt..last_mt:
+        wait per-mblock g2 counter == H/128 (dl.wait acquire)
+        putmem_nbi / self copy gmm2_out -> returned
+    quiet + notify combine flag
+
+Cube:
+  wait dispatch flags -> consume recv_x/recv_sf
+  RoutedGmm1 (M64,N128,BK_G1, event 14 -> AIV0)
+  RoutedGmm2 (M64,N128,BK_G2, wait mblock act counter, event 13 -> AIV0)
+  SharedGmm2 (M32,N128,BK_S2, wait shared mblock counter == cdiv(I_s,64))
+sync_block_all(5)
+
+# Phase H: Finalize
+vector_grid:
+  wait all peer combine flags -> consume returned
+  pid0: stats += expert_counts
+  for task in B * ceil(H/1024):
+    acc = Σ_k weight_k * returned[scatter_map[b,k]]
+    acc *= routed_scaling_factor (if set)
+    acc += Σ_s shared_out[s,b]
+    store BF16 out_y[b]
+```
+
+### 3.2 AscendC URMA W8A8 共享路径（`ProcessShared`）
+
+```cuda
+// PrepareDeviceRoutes / AivOnly:
+//   AIV: reset flags (sharedGmm1Done/sharedActivationDone/sharedRoutedOutput...)
+//        quant BF16 input if needed; route counts/prefix/exchange
+//   SyncAll #1/#2（仅路由/输入准备边界，不是 SharedGmm1 完成边界）
+
+parallel engines:
+
+AIC:
+  WaitRouteSummary()                     // non-decoupled 情况
+  RunSharedGmm<S, First=true>:
+    for group in ceil(bs/256):
+      rows = min(256, bs - group*256)
+      gmm.UpdateProblem(problem{m=rows, n=2*I_s, k=H}, addr)
+      gmm.Begin()
+      for tile owned by core (FirstOwnedComputeTile, GMM1 reverse residue):
+        gmm.Compute(0, tile*256, rows, 256)    // gate 投影 N256
+        gmm.Compute(0, tile*256 + I_s, rows, 256) // up 投影 N256
+        pending.AfterSubmit(First=true, tileId=groupTile)  // FIX 异步，下一次 flush 时 Complete
+      // Complete: Wait FIX_S -> sharedGmm1Done[groupTile]=1
+    gmm.End()  // FIX_S drain
+  MarkCubeComplete()
+  wait AIV0 RoutedPrologueReleased
+  RunSharedGmm<S, First=false>:
+    for group in ceil(bs/256):
+      WaitComputeFlag(sharedActivationDone[group],
+                      (I_s/256) * ceil(rows/128))
+      for tile owned (FirstOwned, GMM2 forward residue):
+        gmm.Compute(0, tile*256, rows, 256)    // K=I_s
+        pending.AfterSubmit(First=false, tileId=group)
+        // Complete: AtomicAdd(sharedRoutedOutput[group], 1)
+  // 之后进入 Reduce 或与其它 engine 收尾
+
+AIV1:
+  RunCooperativeAiv1:
+    SharedActivationState shared(a, core)
+    loop:
+      Pack/Dispatch/Reorder/Combine 轮询（高优先级）
+      if no progress && !shared.Done():
+        shared.TryOne():
+          for owned tasks (group, tile, slice) in shared task table:
+            if slice*128 >= rows: Mark(skip)
+            if sharedGmm1Done[groupTile] == 0: continue
+            // M128 slice x N256，内部按 64 行子块循环
+            for sub in range(0, rows, 64):
+              Load gate/up BF16 from sharedGmm1
+              clamp -> SwiGLU(SeparateSigmoid) -> BF16 round -> MXFP8 quant
+              Store sharedActivation FP8 + scale
+            AtomicAdd(sharedActivationDone[group], 1)
+            Mark(task)
+            return true
+      // AIV0 还并行处理 route summary / prologue / Reduce
+
+AIV0 / AIV1 Reduce:
+  ReduceGeneric<FuseShared=true>:
+    for each token in owned rows:
+      wait route dependency flags
+      for its M256 group:
+        if sharedRoutedOutput[group] < H/256: continue/等待
+      FP32 sum routed weighted BF16 rows
+      if FuseShared: add sharedOutput BF16 as FP32
+      CAST_RINT -> BF16 y
+```
+
+> 注意：URMA S1 的 `SharedActivation` 在 AIV1 的 `RunCooperativeAiv1` 中属于**低优先级、非阻塞轮询任务**；MTE A8W8 路径则在 routed wave 中由 `TryRunSharedExpertActivation` 抢空插入，且通过 `SharedTask` / `flagSharedGmm1Done` 等做更细粒度调度。
+
+---
+
+## 4. Mermaid：当前 `fused.py` 与 AscendC 流水排布
+
+### 4.1 当前 `fused.py`
+
+```mermaid
+flowchart TB
+  subgraph FUSED["fused.py：单个 _fused_megamoe_kernel（GRID 个 AIC + 2*GRID AIV）"]
+    P0["Phase 0<br/>InputQuant（AIV grid）"] --> B0{{"sync_block_all(0)"}}
+
+    B0 --> PA1
+    subgraph PA["Phase A"]
+      PA1["Cube: SharedGmm1<br/>M32×N128, gate/up 共用 x tile<br/>BK_G1 = 512/256/128/64"]
+      PA2["Vector: 可选 Histogram → Metadata count exchange<br/>→ tables → scatter"]
+    end
+
+    PA1 --> B1{{"sync_block_all(1)<br/>等待所有 SharedGmm1 + metadata"}}
+    PA2 --> B1
+
+    B1 --> PB["Phase B<br/>Pack + zero pipe_flags（Vector）"]
+    PB --> B3{{"sync_block_all(3)"}}
+    B3 --> PC["Phase C<br/>DispatchSend（AIV0，UDMA remote / 本地 copy self）"]
+
+    PC --> PD
+    subgraph PD["Phase D（三引擎并行）"]
+      CUBE["Cube<br/>wait dispatch → RoutedGmm1<br/>→ RoutedGmm2<br/>→ SharedGmm2(wait shared MBlock count)"]
+      AIV0["AIV0<br/>RoutedActivation pipe<br/>→ SharedActivation(M32×N64)<br/>→ RoutedGmm2 serialize"]
+      AIV1["AIV1<br/>CombineSend<br/>wait G2 MBlock counter"]
+    end
+
+    CUBE -. "event14 per RoutedGmm1 tile" .-> AIV0
+    AIV0 -. "shared mblock counter ADD" .-> CUBE
+    CUBE -. "event13 per RoutedGmm2 tile" .-> AIV0
+    AIV0 -. "G2 mblock counter ADD" .-> AIV1
+
+    PD --> B5{{"sync_block_all(5)"}}
+    B5 --> PH["Phase H: Finalize<br/>K 路 routed + routed_scale + S 路 shared<br/>+ stats → BF16 y"]
+  end
+```
+
+当前流水中的两个关键串行点：
+
+- **barrier 1**：Phase A 的 `SharedGmm1` 必须全部结束，`Pack`（Phase B）才能开始；AscendC 中 `Pack/Dispatch` 可以继续推进，不必等 `SharedGmm1` 全部完成。
+- **AIV0 内部顺序**：`RoutedActivation → SharedActivation → RoutedGmm2 serialize`，因此 `AIV1 CombineSend` 的 G2 counter 要等 AIV0 完成 routed activation **和** shared activation 后才会开始被推进；这与 AscendC 中 routed combine/reorder 与 `SharedActivation` 独立推进不同。
+
+### 4.2 AscendC URMA W8A8 共享路径
+
+```mermaid
+flowchart TB
+  subgraph ASC["AscendC URMA：ProcessShared（AIC/AIV0/AIV1 并发）"]
+    R["PrepareDeviceRoutes / AivOnly<br/>reset flags · input quant · route exchange"] --> CO
+
+    subgraph AIC["AIC"]
+      G1["RunSharedGmm1<br/>M256 group<br/>gate N256 + up N256<br/>K=H 内部 L1/L0 双缓冲 + UnitFlag + FIX"]
+      RG["RunCubeAndPrologue<br/>RoutedGmm1 / RoutedGmm2<br/>compute task schedule"]
+      G2["RunSharedGmm2<br/>wait sharedActivationDone[group]<br/>M256 group × N256, K=I_s"]
+      G1 -->|"per-tile sharedGmm1Done[groupTile]<br/>FIX 异步 drain 后发布"| RG
+      RG -->|"wait AIV0 RoutedPrologueReleased"| G2
+    end
+
+    subgraph AIV1["AIV1"]
+      CO["RunCooperativeAiv1<br/>高优先级：Pack / Dispatch / RoutedActivation / Reorder / Combine"]
+      SA["SharedActivationState.TryOne<br/>低优先级轮询：M128 slice × N256<br/>内部 sub 64×N256<br/>clamp → SwiGLU → BF16 → MXFP8"]
+      CO -->|"无进度时"| SA
+    end
+
+    G1 -->|"sharedGmm1Done<br/>per (group,tile)"| SA
+    SA -->|"AtomicAdd sharedActivationDone[group]"| G2
+
+    subgraph RED["AIV0/AIV1 Reduce"]
+      RS["ReduceGeneric<FuseShared=true><br/>per token route deps<br/>per M256 group wait sharedRoutedOutput[group]==H/256<br/>FP32 routed + shared → BF16 y"]
+    end
+
+    G2 -->|"AtomicAdd sharedRoutedOutput[group] 每 tile +1"| RS
+    CO --> RS
+  end
+```
+
+对照要点：
+
+- AscendC 的 `SharedGmm1` 与 `SharedGmm2` 都从 **AIC** 发起，但 `SharedActivation` 在 **AIV1** 上异步轮询消费 `sharedGmm1Done`，不占 AIC/AIV0 的 AIV0 routed activation 串行链。
+- `SharedGmm2` 的完成不是靠全局 barrier，而是通过 `sharedRoutedOutput[group]` per-group counter 直接喂给 `Reduce`，在 token 级别与 routed 归约重叠。
+- `SharedGmm1` 的完成是 per-tile `sharedGmm1Done`，因此 `SharedActivation` 可以在 GMM1 还在算后续 tile 时就开始消费已完成的 tile。
+- AscendC 的 routed GMM 结果通过 direct FIX mailbox / completion cursor 在 AIC 与配对 AIV1 之间传递，`SharedGmm2` 和 routed compute 共享 Cube 资源但通过 `RoutedPrologueReleased` / 资源释放点衔接；没有 `fused.py` 的 Phase A/B/C/D/H 这类全核 phase barrier。
+
+---
+
+## 5. 数值与实现细节上的残余差异
+
+1. **SwiGLU 公式实现**
+   - `fused.py`：`neg_gate = clip(-gate, -80, 80)`，`s = gate / (1 + exp(neg_gate)) * up`。
+   - AscendC URMA（W8A8 shared）：`RunSwiGLU<..., SeparateSigmoid=true>` 直接 `Exp(-gate)`，然后 `sigmoid = 1/denominator; s = gate * sigmoid * up`；没有 ±80 截断，且乘法顺序是 `(1/den) * gate * up` 而不是 `gate / den * up`。
+   - 对普通范围结果接近，但**不是逐位一致**；若要求与 AscendC 强对齐，应去掉 `-80/80` clip 或对齐算子顺序（同时保留 `clamp`、BF16 round、MX 量化边界）。
+
+2. **MXFP8 量化路径**
+   - AscendC `MxQuant`：先取 BF16 指数位做 `ReduceMaxWithDataBlock`，`ComputeMxScale` 用指数差生成 E8M0 与 reciprocal BF16 scale，`QuantizeMxFp8Data` 在 BF16 中乘 reciprocalScale，再 `CAST_RINT + SAT` 转 FP8；对零块/特殊指数有单独处理（`FP8_NAN_EXPONENT`、`SPECIAL_EXPONENT_THRESHOLD`）。
+   - `fused.py`：显式 FP32 `amax = max(abs(group))`，`e = floor(log2(amax)) - 8`，`q = groups * exp2(-e)`，再 `clamp(±448)` 转 FP8；零块 `e=-127`。
+   - 常规有限值应一致，但**NaN/Inf/极小值/scale=0 的边界行为及饱和处理**建议单独构造测试锚定。
+
+3. **输入量化**
+   - `fused.py` 的 `_fused_input_quant` 用 `QBM=8, BH=64`，每个 task 直接写独立 `x_fp8_ws/x_sf_ws`，没有 AscendC 的 quant communication-record 打包，也没有 MTE 主路径的 `PrepareSharedExpertInput` 双缓冲拆分拷贝。
+   - `fused.py` routed 与 shared 共用同一份 `x_fp8_ws/x_sf_ws`；AscendC MTE 路径的 shared input 是从通信记录额外拆出的独立 buffer，URMA W8A8 路径则不拆，直接读 `x/xScale`。这是布局路径差异，不影响数学结果。
+
+4. **共享权重布局**
+   - AscendC URMA：原始 ND `[N,K]` 直接按 column-major `[K,N]` 加载，scale `[N, ceil(K/64), 2]` 直接匹配 SB 布局，无需转置。
+   - `fused.py`：host 准备时已转成 `[S,K,N]` 和 N-major `[S,N,K/32]`；`I_s` 不足 64 时额外生成 `pad_w2`/`pad_w2_scale`，kernel 使用 `pad_k`/`pad_blocks`。这是 host 预处理代价和额外内存，非 kernel 数学差异。
+
+5. **额外能力差异**
+   - `fused.py` 支持 `routed_scaling_factor`、type1 时跳过 `packed_w/recv_w` 传输、kernel 内 `stats` 累加、单 kernel 内 `S>1` 与独立 `I_s`。
+   - AscendC URMA `ProcessShared` 只覆盖 `S≤1`；BF16 shared / W4A8 shared 在 `fused.py` 中未实现（当前仅 W8A8，W4A8 通过离线展开复用 W8A8）。
+
+---
+
+## 6. 剩余差距的优先级建议
+
+如果目标是继续向 AscendC 的融合流水靠拢，优先顺序建议是：
+
+1. **打断 barrier 1 对 `SharedGmm1` 的全局同步**：为 `SharedGmm1` 增加 per-(s,mt) 或 per-tile 完成计数，让 `SharedActivation` 用 per-tile flag 异步消费，并让 `Pack/Dispatch` 不被 `SharedGmm1` 整体完成阻塞。
+2. **拆分 AIV0 串行链**：把 `RoutedGmm2 serialize` 移到 `SharedActivation` 之前，或让 `AIV1` 直接消费 `gmm2_out` 的完成事件，使 `CombineSend` 不必等待 shared activation；这对应 AscendC 中 AIV1 独立推进 combine 的做法。
+3. **去掉 barrier 5 的全局收尾**：将 `SharedGmm2` 完成按 `(s, MBlock)` 或按 token group 发布到计数器，在 Finalize 内按 token 等待对应 shared 组就绪，和 AscendC 的 `sharedRoutedOutput[group]` / `Unpermute::AccumulateSharedExpertForToken` 对齐。
+4. **对齐 tile 组织和任务归属**：评估将共享 GMM 的 `M32` 提升到更接近 AscendC 的 `M64/128/256`、或至少让多个 N tile 复用同一任务上下文；同时引入 AscendC 的 `FirstOwnedGroupTile` / group phase 旋转，避免小 B / 不规则 group 下的任务共振和事件开销。
+5. **数值逐位对齐**：处理 SwiGLU 的 ±80 clip 与运算顺序，以及 MX 量化特殊值路径；在 `fused.py` 的 SwiGLU/MX 边界上增加与 AscendC 的对拍测试。
+
+---
+
+## 7. 关于 WAVE 编排的结论
+
+**结论：当前 Triton 走 URMA 写法，不建议引入 AscendC MTE 主路径的 WAVE 编排；保持并完善 URMA 式“细粒度事件驱动 + 连续专家流水”更合适。**
+
+WAVE 不是 AscendC 的通用最优结构，而是 MTE 主路径的实现选择；URMA 路径本身不使用 WAVE：
+
+| 维度 | AscendC MTE A8W8 Wave | AscendC URMA（`ProcessRouted` / `ProcessShared`） | 当前 Triton |
+|---|---|---|---|
+| 编排单位 | `mGroupsPerWave_` 个 M256 group 为一个 wave；`DispatchNextWave` / `ProcessGmm1Wave` / `ProcessGmm2Wave` / `ProcessCombineExperts` 按 wave 滚动 | 无 WAVE；host 规划的 `ComputeBatchTask` 按 expert batch 交错 GMM1/GMM2，设备侧连续执行 | 无 WAVE；按 phase + per-MBlock counter / per-src counter 推进 |
+| 通信模型 | MTE + packetized Combine / ROCE gateway，需要把 Dispatch/Combine 切成有界 batch | 每 peer UDMA/QP，按 CV/WQE 完成 + per-fragment/group/token flag 推进 | 每 peer `putmem_nbi` + quiet + notify，per-src / per-MBlock `dl.wait` |
+| 依赖发布 | wave 边界 + 各 stage 内部 flag；依赖较粗，配合 bounded lookahead（W0/W1） | `packReady`、`dispatchReady`、`inputScaleDone`、`activationDone`、`gmm2Done`、`sharedGmm1Done`、`sharedActivationDone`、`sharedRoutedOutput` 等细粒度计数；`RunCooperativeAiv1` 单循环轮询 Pack/Dispatch/Reorder/Combine/SharedActivation | `mblock` activation/G2/shared 计数器、block-local `sync_block_*`、per-peer combine flag |
+| 负载均衡 | wave 内 group 切分，配合 `startBlockIdx_` 处理 core 共振 | `FirstOwnedGroupTile`/group phase 旋转 + 全局 tile ownership，跨专家连续分配 | 当前为 `task_id % GRID`，可继续换成 URMA 式 ownership cursor |
+| 共享专家位置 | shared GMM1 在进入 wave 前，shared GMM2 在 routed 之后单独 tail | SharedGmm1 与 route/pack 并发；SharedActivation 在 AIV1 协作循环中低位轮询；SharedAdd 融进 Reduce | SharedGmm1 在 Phase A，SharedActivation 在 AIV0 串行链中，最后 barrier 后 finalize |
+
+不建议引入 WAVE 的具体原因：
+
+1. **会重新收粗已经细粒度的依赖边界**
+   WAVE 语义天然要求“本 wave 的 Dispatch 完成 / 本轮 GMM1 完成 / 本轮 GMM2 完成 / 本轮 Combine 完成”形成滚动边界。`fused.py` 已经可以用 per-MBlock counter 和 per-src G2 counter 表达同样依赖，粒度更细；引入 WAVE 会把细粒度等待重新收粗，在小 B、稀疏/偏斜路由以及 shared expert 并发时容易造成 core 间木桶效应。
+
+2. **URMA 通信不需要按 wave 批处理**
+   URMA 的 Pack/Dispatch/Combine 按 peer/CV 的 WQE 和完成信号推进，`RunCooperativeAiv1` 每轮可以只做一次 Pack 配额 / 一个 Dispatch CV / 一个 Reorder / 一个 Combine / 一个 SharedActivation，不需要先把一批 expert 划成 wave 才能与通信重叠。Triton 目前也是按源 rank/mblock 流式 `CombineSend`，加 WAVE 反而要额外维护 wave→chunk/peer 映射。
+
+3. **当前 Triton 是 full-capacity 缓冲，没有 wave 级 workspace 回收压力**
+   现在 `recv_x/recv_sf/returned/packed_*` 均为全量分配；WAVE 原本的一大收益是配合有限 ring/wave buffer 控制复用范围。若后续为大 B/HBM 做 ring staging，AscendC URMA 已有 `gmm2RingCvs`、`activationRingGroups` 这类 per-MBlock/per-CV credit 可借鉴，比 coarse WAVE 更适合 URMA；Triton 应做 per-MBlock ring credit，而不是 WAVE。
+
+4. **当前应该补的是 URMA 化细粒度流水，而不是 WAVE**
+   - 去掉或弱化 `sync_block_all(1/3/5)`：
+     - `SharedGmm1` 使用 per-tile/per-(s,mt) counter，`SharedActivation` 异步消费，不用 barrier 1 把 Pack 卡在 SharedGmm1 后面；
+     - Pack → Dispatch 用 per-CV/per-peer packed-ready 计数流式化，不等 Phase B 全量 pack 完后再进入 Phase C；
+     - `SharedGmm2` 完成发布 per-group/per-MBlock counter，Finalize/Reduce 按 token/group 等待，替换 barrier 5。
+   - 采用 AscendC URMA 的 host-planned `ComputeBatchTask` 交错 GMM1/GMM2，或设备侧按 fragment/mblock ready 队列做 lookahead，而不是 wave 切分。
+   - 把 `AIV1` 从只做 `CombineSend` 扩展为 URMA 式协作循环（Pack / Dispatch / Reorder / Combine / SharedActivation 的优先级轮询），把共享专家 activation 移出 AIV0 串行链。
+   - 任务分配改为 URMA 式全局 tile ownership + group phase 旋转，替代 `task_id % GRID`。
+
+**例外**：未来若 Triton 切到 MTE/RoCE packetized 或 EP32 分层 gateway 传输，或明确需要按 wave 回收有限的片上/对称缓冲窗口，wave 式批处理才可能有意义。当前 URMA `putmem_nbi + quiet + notify + dl.wait` 通信模型下，WAVE 是额外粗粒度调度层，收益小、复杂度高。
