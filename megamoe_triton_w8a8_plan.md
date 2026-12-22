@@ -565,6 +565,65 @@ counters/credits + UDMA/notify-wait 做时序控制（参考教程的 fused kern
    多 QP/角色并行、Dispatch-GMM/GMM-Combine 融合（按教程模式，仍须在
    单融合 kernel 内）、`type=1`/BF16 输入/timer/动态权重/公开 API backend
    集成。所有新增 feature 仍须满足 §3.4 的单 kernel 门禁，不能回退多 launch。
+   2026-12-22 后的细粒度演进优先级见 §4.4 与
+   `megamoe_triton_vs_ascendc_phase_diff.md` §6–§7（不要按旧列表直接做 WAVE）。
+
+### 4.4 后续演进目标（M5+，2026-12-22 修订）
+
+> 依据：`megamoe_triton_vs_ascendc_phase_diff.md` §6–§7 以及 M5/M6/M7 的
+> EP4 target/smoke 实测。当前单融合实现已完成：GMM1→Activation→GMM2 的
+> block-local + per-mblock 流水、CombineSend per-mblock 流式、metadata 并行
+> 表/大容量 scatter、type0 跳过 `packed_w/recv_w`、barrier 4 替换为本地
+> `dispatch-ready` flag、Phase A SharedGmm1 与 metadata 重叠、SharedActivation
+> 前移到 `gmm2_serialize` 之前。剩余全核 barrier 主要是 1/3/5（及可选 0/2）。
+
+**P0（优先，拆掉剩余粗粒度同步与 AIV0 串行链）**
+
+1. **AIV1 协作循环 + SharedActivation 移出 AIV0**：按 AscendC URMA 的
+   `RunCooperativeAiv1`/`TryOne` 思路，让 AIV1 在高优先级 `CombineSend` 空隙
+   推进 shared activation；AIV0 保留 routed activation + G2 serialize。注意
+   AIV subcore1 `signal_op ADD` 无效，完成计数必须改用 `SET` 协议或协调者
+   归并，并保持 shared 计数尽早发布给 Cube SharedGmm2。不要仅把
+   `Gmm2 serialize` 提前到 `SharedActivation` 之前来凑顺序（target s1 实测
+   反而回退约 5 us）。
+2. **打断 barrier 1/3 对 SharedGmm1 的耦合**：Vector 侧 metadata→Pack→
+   Dispatch 采用本地 ready 计数/每 peer packed-ready 流式推进；Cube 侧
+   SharedGmm1 以 per-tile/per-`(s,mt)` 完成计数发布，完成后直接等 dispatch
+   flags 进入 routed GMM1；SharedActivation 按对应 tile/mblock 异步消费。
+   避免用已知 small shape 更慢的 `all_vector` barrier；设计本地计数时注意
+   subcore1 ADD 限制与 repeatability。
+3. **SharedGmm2/Finalize 去 barrier 5（有条件）**：按 `(s,mt)`/H-tile 发布
+   SharedGmm2 完成计数，Finalize 按 token/group 等待实际使用的 shared 组。
+   已验证“所有 finalize worker 各自 dl.wait 本地 flag”会让 target s0/s1 回退
+   8–15 us，必须设计更低开销的组级等待或复用 per-src flag；达不到收益时保留
+   barrier 5。
+
+**P1（粒度、负载与通信流水）**
+
+4. **URMA 式任务归属**：用全局 tile ownership cursor + group phase/反向
+   residue 旋转替换 `task_id % GRID`（SharedGmm1 反向、SharedGmm2 正向），
+   避免 `gcd(tiles_per_group, GRID)` 共振；配合 per-tile 完成发布。
+5. **shape-aware tile 策略**：大 B 评估共享 GMM 的 M64/128/256 与 N128/256
+   （受 `dot_scaled`/UB/L1 约束），小 B 保留足够任务铺满 Cube（target B=16、
+   I_s=2304 当前 18 个双投影任务）；不要盲目增大 N 降低并行度。
+6. **Dispatch/Pack 继续流式化**：向 per-CV/per-peer packed-ready、发送与 Pack
+   重叠、目的侧拉取/多 QP 演进。保留已验证路径：小容量按 bucket 标量 scatter，
+   大容量 `B_cap*K > 256` 走 `tl.cumsum` 并行 scatter；不要用实测慢 0.3–1 ms
+   的小容量并行 cumsum/二维前缀 scatter/单核串行 scatter。
+
+**P2（目标集群、容量与能力）**
+
+7. 真实 EP16/EP32（跨节点 UDMA/RoCE、多 QP/rail/gateway）验证；大 B 超
+   full-buffer 时做 per-MBlock ring/credit/分层缓冲（不是 MTE WAVE）。
+8. 原生 E2M1 混合 MX lowering 就绪后接原生 W4A8（当前 DSV4.1 routed FP4+
+   shared FP8 已由离线 E2M1→E4M3 展开覆盖）；按需求补 `topk_idx=-1` mask、
+   combine 量化、BF16 shared、动态权重/view、timer/ACL Graph/公开 backend。
+9. SwiGLU ±80 clip/运算顺序、MX 特殊值逐位对齐仅在需要 bitwise golden 时
+   作为验收项补齐。
+
+**约束/回退记录**：不引入 MTE A8W8 WAVE，保持 URMA 式细粒度事件驱动；
+不恢复 barrier 4；不把 finalize 换成 per-worker 本地 flag 轮询；不牺牲单 kernel
+门禁与 host 热路径约束。
 
 ---
 

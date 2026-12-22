@@ -8,6 +8,12 @@
 > `SharedGmm1` → `SharedActivation` → `SharedGmm2` → `SharedAdd`（Triton 中在 `Finalize` 内；AscendC 中融合进 `Reduce`/`Unpermute`）
 > `RoutedGmm1` → `RoutedActivation` → `RoutedGmm2` → `Combine` → `Reduce/Finalize`
 > `gate/up`、`BF16 round`、`MXFP8 quant`、`E8M0 scale`、`M256 group / MBlock`、`TileM/TileN/TileK`、`L1/L0 double buffer`、`UnitFlag`、`FIX drain`。
+>
+> **2026-12-22 状态**：本文 §1–§4 的“当前 `fused.py`”已反映 M6/M7 后的实现状态
+> （SharedGmm1 与 Phase A metadata 重叠、barrier 4 已由本地 dispatch-ready flag
+> 替代、type0 跳过 `packed_w/recv_w`、AIV0 顺序为
+> `RoutedActivation → SharedActivation → Gmm2 serialize`）。§6 演进目标已按本轮
+> 实验与 §7 的 URMA 结论修订；§7 结论不变（不引入 MTE WAVE）。
 
 ---
 
@@ -306,15 +312,118 @@ flowchart TB
 
 ---
 
-## 6. 剩余差距的优先级建议
+## 6. 演进目标（2026-12-22 修订）
 
-如果目标是继续向 AscendC 的融合流水靠拢，优先顺序建议是：
+> 修订依据：当前单融合实现已完成 Phase A `SharedGmm1` 与 metadata 重叠、type0 跳过
+> `packed_w/recv_w` 传输、本地 `dispatch-ready` flag 替代 barrier 4、`SharedActivation`
+> 前移到 `gmm2_serialize` 之前、`TOPK_WEIGHTS_TYPE` 编译期特化等优化；剩余全核
+> `sync_block_all` 仅为 barrier 1（metadata + SharedGmm1 → Pack）、barrier 3
+> （Pack → Dispatch）、barrier 5（Phase D → Finalize），以及可选的 Phase 0/2。
+> 目标从“继续微调现有 phase”调整为“按 AscendC URMA 的细粒度事件驱动方式，
+> 逐段拆掉剩余粗粒度 phase/串行链”。
 
-1. **打断 barrier 1 对 `SharedGmm1` 的全局同步**：为 `SharedGmm1` 增加 per-(s,mt) 或 per-tile 完成计数，让 `SharedActivation` 用 per-tile flag 异步消费，并让 `Pack/Dispatch` 不被 `SharedGmm1` 整体完成阻塞。
-2. **拆分 AIV0 串行链**：把 `RoutedGmm2 serialize` 移到 `SharedActivation` 之前，或让 `AIV1` 直接消费 `gmm2_out` 的完成事件，使 `CombineSend` 不必等待 shared activation；这对应 AscendC 中 AIV1 独立推进 combine 的做法。
-3. **去掉 barrier 5 的全局收尾**：将 `SharedGmm2` 完成按 `(s, MBlock)` 或按 token group 发布到计数器，在 Finalize 内按 token 等待对应 shared 组就绪，和 AscendC 的 `sharedRoutedOutput[group]` / `Unpermute::AccumulateSharedExpertForToken` 对齐。
-4. **对齐 tile 组织和任务归属**：评估将共享 GMM 的 `M32` 提升到更接近 AscendC 的 `M64/128/256`、或至少让多个 N tile 复用同一任务上下文；同时引入 AscendC 的 `FirstOwnedGroupTile` / group phase 旋转，避免小 B / 不规则 group 下的任务共振和事件开销。
-5. **数值逐位对齐**：处理 SwiGLU 的 ±80 clip 与运算顺序，以及 MX 量化特殊值路径；在 `fused.py` 的 SwiGLU/MX 边界上增加与 AscendC 的对拍测试。
+### 6.0 已落地基线（不再重复作为待办）
+
+- 单次 forward 单个 `_fused_megamoe_kernel`；host 热路径无设备读取/辅助 kernel。
+- M5/M6/M7：GMM1→Activation→GMM2 已用 block-local event + per-mblock counter 流水化；
+  CombineSend 已按 mblock 流式发送；计数广播/重表/大容量 scatter 已并行化；type0
+  跳过权重搬运；barrier 4 已由本地 `dispatch-ready` flag 替代。
+- 当前 AIV0 顺序为 `RoutedActivation → SharedActivation → Gmm2 serialize`。
+  在 EP4 target `s1_fp8_b16_clamp10` 上，该顺序比把 `Gmm2 serialize` 提到
+  `SharedActivation` 之前约快 5 us；不要只按 AscendC 名字对齐而草率回退顺序，
+  应通过角色拆分真正解耦两者。
+
+### 6.1 P0：拆掉剩余 Vector/Cube 全局 phase 依赖（影响最大）
+
+1. **AIV1 协作化：把 `SharedActivation` 移出 AIV0 串行链**
+   - 目标：AIV1 以低优先级轮询方式在 `CombineSend` 空隙执行 `SharedActivation`
+     （对齐 AscendC `RunCooperativeAiv1` + `SharedActivationState.TryOne`），
+     或至少让 `SharedActivation` 与 `CombineSend` 由同一个 AIV1 协作循环推进；
+     AIV0 只保留 `RoutedActivation` 与 `Gmm2 serialize`，避免 shared activation
+     延迟 G2 counter/combine 启动，同时保持 shared 计数尽早发布给 Cube `SharedGmm2`。
+   - 约束：AIV subcore1 的 `signal_op ADD` 无效（见 `megamoe_triton_known_issues.md`），
+     不能照搬 AIV0 的共享 mblock ADD 计数；需要基于 `SET` 的任务/组完成协议
+     （例如按 `(s,mt)` 单发布者 `SET`，或由 AIV0/协调者归并）并验证无死锁。
+   - 验收：target `s1_fp8_b16_clamp10` 与 smoke S=1/2 正确性、repeatability、
+     单 kernel profiler；用 combine 启动时间/Phase D 时长做 A/B。
+
+2. **打断 barrier 1 / barrier 3 对 Cube `SharedGmm1` 的耦合**
+   - 目标：Vector 侧 `metadata → Pack → DispatchSend` 以本地 ready 计数/每 peer
+     就绪信号连续推进，不再等 Cube 的 `SharedGmm1` 全部完成；Cube 侧
+     `SharedGmm1` 以 per-tile 或 per-`(s,mt)` 完成计数发布，完成后直接进入
+     routed GMM1（等待 dispatch flags 即可）；`SharedActivation` 按对应 shared
+     tile/mblock 计数异步消费，不再依赖 barrier 1。
+   - 关键设计点：metadata 完成后需让所有 vector worker 进入 Pack，但不能再引入
+     全局 `all` barrier 或已知在 small shape 上更慢的 `all_vector` barrier；优先
+     设计轻量本地计数/分发布（注意 subcore1 `ADD` 限制），并确保 `Pack → Dispatch`
+     可按 `(dst, le)`/per-peer 流式启动（打断 barrier 3）。
+   - 验收：目标形状下 `SharedGmm1` 较慢时 Pack/Dispatch 不被阻塞；small shape
+     不能因同步机制回退；M2.5 9 例 + M4 + M3 全部回归。
+
+3. **SharedGmm2/Finalize 去 barrier 5（有条件推进）**
+   - 目标：Cube `SharedGmm2` 每个 `(s,mt)`/H-tile 完成后发布完成计数；Finalize
+     只按 token/group 等待实际使用的 shared 组（对齐 AscendC
+     `sharedRoutedOutput[group]` / `AccumulateSharedExpertForToken`），Combine 的
+     per-src flag 继续作为 routed 行依赖。
+   - **已验证约束**：直接把 barrier 5 替换为“所有 finalize worker 各自
+     `dl.wait` 本地 flag”会让 target s0/s1 回退约 8–15 us；实现前必须先设计
+     更便宜的等待粒度（按 group/任务所有权、单协调者或复用现有 per-src flag），
+     否则保留 barrier 5，不要为形式对齐牺牲延迟。
+   - 可并行评估：让 AIV1 直接消费 `gmm2_out` 的 per-mblock ready（省掉 AIV0
+     `gmm2_serialize` 中继），但同样要解决跨 subcore 同步与内存序。
+
+### 6.2 P1：计算粒度、任务归属与通信流水
+
+4. **URMA 式任务归属与 group phase 旋转**
+   - 将 `task_id % GRID` 的简单轮询替换为全局 tile ownership cursor +
+     group phase/反向 residue 旋转（SharedGmm1 反向、SharedGmm2 正向），避免
+     `gcd(tiles_per_group, GRID)` 共振和 group 首尾核负载失衡；同时评估
+     `SharedGmm1/2` 的 per-tile 完成发布（`TileCompletion` 可延迟一拍 FIX drain）。
+   - 验收：小 B、偏斜/空专家、多 S/独立 `I_s` 下负载均衡与尾延迟改善；
+     事件/计数数量受控。
+
+5. **Tile 策略按 B/shape 自适应**
+   - AscendC 共享 GMM 是 `M256 × N256`，当前 Triton 是 `M32 × N128`（Activation
+     `M32 × N64`）。大 B 下适度提升 M（64/128/256 中评估 UB/L1/`dot_scaled`
+     可行性）和 N（128/256）可降低标量/tile 固定开销；小 B 下必须保留足够
+     任务数铺满 Cube（target B=16、I_s=2304 当前 18 个双 gate/up 任务已接近
+     32 Cube 核占用，盲目增大 N 会减少并行度）。
+   - 结合 `SharedGmm1` 的门/上投影布局、共享输入复用、K padding 约束选择
+     shape-aware policy；验收以 target/smoke/ep32_bs96 实测为准。
+
+6. **Dispatch/Pack 协议继续流式化（URMA 方向）**
+   - 当前仍是全量 Pack → barrier 3 → 整桶 UDMA push + per-peer flag；后续按
+     `(dst, le)`/CV 粒度发布 packed-ready，发送与 Pack 重叠；评估目的侧拉取或
+     多 QP/分层传输作为 EP16/EP32 阶段工作。
+   - 已验证不要回退：小容量 scatter 保持按 bucket 标量扫描，大容量
+     （`B_cap*K > 256`）保持 `tl.cumsum` 并行 scatter；不要改用小容量并行
+     cumsum/二维前缀 scatter/单核串行 scatter（分别回退约 0.3–1 ms）。
+
+### 6.3 P2：容量、目标集群与数值对齐
+
+7. **EP16/EP32 真机与容量演进**
+   - 当前仅在 EP4 验证；P32 `B=16384` 只是 CPU 容量验证。下一步需真实
+     EP16/EP32（跨节点 UDMA/RoCE、多 QP、rail/gateway）验证；超过
+     full-buffer 容量阈值时引入 per-MBlock ring/credit 与分层缓冲（不是 WAVE）。
+8. **W4A8/能力面**
+   - 官方 DSV4.1 routed FP4 + shared FP8 已由离线 E2M1→E4M3 展开支持；
+     原生 E2M1 混合 MX lowering 可用后再接原生 W4A8 变体。`topk_idx=-1` mask、
+     combine 量化、BF16 shared、动态权重/view、timer/ACL Graph/公开 backend
+     等按产品需求排期，且都必须并入单融合 kernel。
+9. **数值逐位对齐（可选/按验收需要）**
+   - SwiGLU 的 ±80 clip 与 `gate/den*up` 顺序、MX 量化 NaN/Inf/极小值/scale=0
+     边界与 AscendC 不完全逐位一致；若产品要求 bitwise 对齐，按 Anchored
+     golden 逐项对拍，否则保持当前精度契约并补充边界测试。
+
+### 6.4 明确不纳入 / 已回退方案
+
+- **不引入 MTE A8W8 WAVE 编排**（理由见 §7）；保持 URMA 式事件驱动 + 连续专家流水。
+- 不把 finalize 简单换成 per-worker 本地 `dl.wait` flag（实测回退）；不把
+  `SharedActivation` 盲目移回 `gmm2_serialize` 之后（实测 target s1 回退）。
+- 不重新加入 barrier 4；保留本地 dispatch-ready + remote epoch flag 的 acquire
+  链。
+- 不牺牲单 kernel 门禁、不做 host 热路径设备读取/辅助 kernel；M1/M2 multi-kernel
+  仅作调试脚手架。
 
 ---
 
@@ -344,12 +453,12 @@ WAVE 不是 AscendC 的通用最优结构，而是 MTE 主路径的实现选择�
    现在 `recv_x/recv_sf/returned/packed_*` 均为全量分配；WAVE 原本的一大收益是配合有限 ring/wave buffer 控制复用范围。若后续为大 B/HBM 做 ring staging，AscendC URMA 已有 `gmm2RingCvs`、`activationRingGroups` 这类 per-MBlock/per-CV credit 可借鉴，比 coarse WAVE 更适合 URMA；Triton 应做 per-MBlock ring credit，而不是 WAVE。
 
 4. **当前应该补的是 URMA 化细粒度流水，而不是 WAVE**
-   - 去掉或弱化 `sync_block_all(1/3/5)`：
-     - `SharedGmm1` 使用 per-tile/per-(s,mt) counter，`SharedActivation` 异步消费，不用 barrier 1 把 Pack 卡在 SharedGmm1 后面；
-     - Pack → Dispatch 用 per-CV/per-peer packed-ready 计数流式化，不等 Phase B 全量 pack 完后再进入 Phase C；
-     - `SharedGmm2` 完成发布 per-group/per-MBlock counter，Finalize/Reduce 按 token/group 等待，替换 barrier 5。
+   - 按 §6 修订目标，先拆 AIV0 串行链与 barrier 1/3 依赖：
+     - `SharedGmm1` 使用 per-tile/per-(s,mt) counter，`SharedActivation` 由 AIV1 协作循环异步消费，Pack/Dispatch 不再被 SharedGmm1 整体完成阻塞；
+     - Pack → Dispatch 用 per-CV/per-peer packed-ready 计数流式化，逐步去掉 barrier 3；
+     - `SharedGmm2` 完成发布 per-group/per-MBlock counter，Finalize 按 token/group 等待对应 shared 组；替换 barrier 5 前先解决 per-worker 本地 flag 等待的回退问题，否则保留 barrier 5。
    - 采用 AscendC URMA 的 host-planned `ComputeBatchTask` 交错 GMM1/GMM2，或设备侧按 fragment/mblock ready 队列做 lookahead，而不是 wave 切分。
    - 把 `AIV1` 从只做 `CombineSend` 扩展为 URMA 式协作循环（Pack / Dispatch / Reorder / Combine / SharedActivation 的优先级轮询），把共享专家 activation 移出 AIV0 串行链。
-   - 任务分配改为 URMA 式全局 tile ownership + group phase 旋转，替代 `task_id % GRID`。
+   - 任务分配改为 URMA 式全局 tile ownership + group phase 旋转，替代 `task_id % GRID`；tile 大小按 B/shape 自适应（大 B 才增大 M/N，小 B 保留 Cube 占用）。
 
 **例外**：未来若 Triton 切到 MTE/RoCE packetized 或 EP32 分层 gateway 传输，或明确需要按 wave 回收有限的片上/对称缓冲窗口，wave 式批处理才可能有意义。当前 URMA `putmem_nbi + quiet + notify + dl.wait` 通信模型下，WAVE 是额外粗粒度调度层，收益小、复杂度高。
