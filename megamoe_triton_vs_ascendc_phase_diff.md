@@ -462,3 +462,57 @@ WAVE 不是 AscendC 的通用最优结构，而是 MTE 主路径的实现选择�
    - 任务分配改为 URMA 式全局 tile ownership + group phase 旋转，替代 `task_id % GRID`；tile 大小按 B/shape 自适应（大 B 才增大 M/N，小 B 保留 Cube 占用）。
 
 **例外**：未来若 Triton 切到 MTE/RoCE packetized 或 EP32 分层 gateway 传输，或明确需要按 wave 回收有限的片上/对称缓冲窗口，wave 式批处理才可能有意义。当前 URMA `putmem_nbi + quiet + notify + dl.wait` 通信模型下，WAVE 是额外粗粒度调度层，收益小、复杂度高。
+
+---
+
+## 8. AscendC SyncAll 与 Triton `sync_block_all` 的对应关系
+
+### 8.1 语义对应
+
+- AscendC `SyncAll<false>()`：本地 MIX 全核屏障，AIC + AIV 全部参与（AIC 通过 intra-block 等待两个 AIV，再做 FFTS 跨 AIC 同步后放行 AIV）。
+- AscendC `SyncAll<true>()`：**AIV-only** 屏障，只同步所有 AIV，AIC 不参与。
+- Triton `ext.sync_block_all("all", event)` ↔ **`SyncAll<false>()`**（AIC + AIV 全本地）。
+- Triton `ext.sync_block_all("all_vector", event)` ↔ **`SyncAll<true>()`**（仅 AIV 全向量核同步）。
+- 当前 `fused.py` 里的 barrier 0/2/1/3/5 都只用了 `"all"`，尚未使用 `"all_vector"`；后者是 Triton 侧已有的 AIV-only 同步能力，之前“没有等价物”的说法应更正为“语义上有等价物，但当前实现未使用”。
+
+> API 参考：`~/triton/triton-ascend`（`third_party/ascend/AscendNPU-IR/docs/source/zh_cn/developer_guide/conversion/triton_interface.md`、
+> `docs/zh/python-api/_ascend_constraints.py`、`third_party/ascend/language/cann/extension/core.py`）。
+> `extension.sync_block_all(mode, event_id)` 支持 `mode ∈ {"all_cube", "all_vector", "all", "all_sub_vector"}`，
+> `event_id ∈ [0, 15]`；其中 `all` 同步 Cube+Vector 全部核，`all_vector` 同步所有 Vector 核，`all_cube` 同步所有 Cube 核，
+> `all_sub_vector` 同步子 Vector 核。使用 Ascend 亲和同步 API 时需设置 `disable_auto_inject_block_sync=True`。
+> 文档中 `all_sub_vector` 存在，但当前 `TritonToHIVM` 的 `sync_block_all` 转换只显式处理 `all_cube` / `all_vector` / `all`，后续若使用需先验证编译器支持。
+
+### 8.2 AscendC 中的 SyncAll 位置
+
+| AscendC 位置 | 类型 | 作用 |
+|---|---|---|
+| `mega_moe_urma/stage/mega_moe_route_prepare.hpp:543` `PrepareDeviceRoutes` SyncAll #1 | `SyncAll<false>` | 等 AIV 完成 flag reset、输入量化/反量化、`RouteOwnedExperts` 本地计数/路由 |
+| `route_prepare.hpp:551` SyncAll #2 | `SyncAll<false>` | 等 leader 写完 `RouteExpertPrefix`，再允许 `RouteExchange` |
+| `route_prepare.hpp:465-510` `PrepareDeviceRoutesAivOnly` | 无 SyncAll | 用 AIV-only 软件 barrier：`kLocalFlagAivRouteSync1` + `sync2`，避免阻塞 AIC 的 SharedGmm1 |
+| `mega_moe_urma/mega_moe_urma.hpp:104` `TraceLocalSync(0U)`（`ProcessRouted`） | `SyncAll<false>` | 启动阶段 PublishPeerStart + 2 轮 startup Pack 后的本地 MIX join，然后三引擎分流；`ProcessShared` 没有这一步 |
+| `mega_moe_urma/mega_moe_urma.hpp:148 / 272` `TraceLocalSync(3U)` | `SyncAll<false>` | Reduce/Quiet 之后的最终本地 join，随后写 epoch/返回 |
+| `mega_moe_arch35.hpp:1263` / `mega_moe_wave_a8w8.hpp:1009` | `SyncAll<false>` | `ProcessInputPreparationStage` 后，AIC 等 AIV 完成输入准备再进 GMM |
+| `mega_moe_arch35.hpp:1181` | `SyncAll<true>` | `decodeInputReady_` 下 quant owner 与 count owner 之间的 AIV-only 同步 |
+| `mega_moe_arch35.hpp:1164` | `SyncAll<false>` | BF16 decode 专用：量化/打包后 AIC 才能做 early `SharedFp8Projection` |
+| `mega_moe_arch35.hpp:1392/1394` / `mega_moe_wave_a8w8.hpp:976` | `SyncAll<true>` | routed stages + `ExportCompactExpertTokenCounts` 之后、shared GMM2/output 之前的 AIV-only join |
+| `mega_moe_common/common/mega_moe_utils.hpp:677`（`CrossRankSyncInWorldSize`） | 内部 `SyncAll<true>` | 跨 rank 输出握手后的 AIV-only 本地同步 |
+
+**URMA 的计算/通信主循环内部没有 SyncAll**：`RunSharedGmm1/2`、`RunCooperativeAiv1`、`ReduceGeneric` 靠 per-tile/group/token flag 和 counter 依赖推进；AscendC 只在 route prepare（2 次）、startup/final local join 使用 `SyncAll<false>`，MTE 主路径才额外使用 `SyncAll<true>` 做 AIV-only 子阶段屏障。
+
+### 8.3 映射到 Triton 的 Phase 边界
+
+| Triton 位置 | 对应 AscendC 语义 | 说明 |
+|---|---|---|
+| `Phase 0 → Phase A` 的 `sync_block_all("all", 0)`（`fused.py:1597`） | 最接近 URMA SyncAll #1（`route_prepare.hpp:543`）/ MTE input prep 后 `SyncAll<false>`（`arch35.hpp:1263`） | 都覆盖输入量化后的边界；但 AscendC 还把 flag reset、route count 等放在该屏障之前，Triton 的 `zero pipe_flags` 放在 Phase B |
+| `Phase A` 内 histogram 后的 `sync_block_all("all", 2)`（`fused.py:1615`） | 无单独 AscendC SyncAll 对应；最接近 `PrepareDeviceRoutesAivOnly` 的 AIV 软件 barrier（`kLocalFlagAivRouteSync1`）或 URMA SyncAll #1 内的计数阶段 | Triton 单独为 `PARALLEL_HISTOGRAM` 加全核屏障；AscendC 的 histogram/count 合并在 route prepare 阶段 |
+| `Phase A → Phase B` 的 `sync_block_all("all", 1)`（`fused.py:1664`） | 最接近 URMA SyncAll #2（`route_prepare.hpp:551`），但不等价 | AscendC SyncAll #2 在 `RouteExpertPrefix` 后、`RouteExchange` 前；Triton barrier 1 还额外等完全部 `SharedGmm1` + metadata tables/scatter。URMA 的 `SharedGmm1` 完成靠 per-tile `sharedGmm1Done`，不是 SyncAll |
+| `Phase B → Phase C` 的 `sync_block_all("all", 3)`（`fused.py:1681`） | 无直接对应；最接近 URMA `ProcessRouted` 的 startup `TraceLocalSync(0)`（`mega_moe_urma.hpp:104`） | AscendC Pack/Dispatch 按 CV 流式重叠；startup join 只覆盖前 2 轮 Pack，不是“全部 Pack 完成”屏障，`ProcessShared` 更无对应 SyncAll |
+| `Phase D → Phase H` 的 `sync_block_all("all", 5)`（`fused.py:1786`） | 部分对应 MTE AIV-only `SyncAll<true>`（`arch35.hpp:1392` / `wave_a8w8.hpp:976`）和 URMA Reduce 前的依赖等待，但不等价 | AscendC 该处是 AIV-only，且 MTE 在 shared GMM2 之前；Triton 是 AIC+AIV 全核，且在 `SharedGmm2`/Combine 之后。URMA Reduce 按 token/group 等 `sharedRoutedOutput`/combine 依赖，无全核 SyncAll |
+| `Phase H` 内 peer combine flag 的 `dl.wait`（`fused.py:1432-1443`） | 对应 `CrossRankSyncInWorldSize` 的跨 rank 握手部分（`mega_moe_utils.hpp` + 其中 `SyncAll<true>`） | Triton 是 per-peer `dl.wait(acquire)`；AscendC 握手后还会做一次 AIV-only `SyncAll<true>`，Triton 当前没有这层本地 AIV 屏障 |
+| `Phase H` 结束 | 对应 URMA 最终 `TraceLocalSync(3)`（`mega_moe_urma.hpp:148/272`） | AscendC 在 Reduce/Quiet 后做最终 AIC+AIV 本地 join 再写 epoch/返回；Triton 没有 kernel 内最终 join，依赖 kernel launch 结束隐式完成 |
+
+### 8.4 结论
+
+- **Triton 具备两种同步语义**：`sync_block_all("all", event)` ≈ AscendC `SyncAll<false>()`，`sync_block_all("all_vector", event)` ≈ AscendC `SyncAll<true>()`。
+- 当前 `fused.py` 的所有 phase barrier 都是全核 `"all"`，因此整体强于 AscendC 的局部同步语义；尤其 barrier 1/3/5 在 AscendC URMA 中都没有直接的全核 SyncAll 对应，AscendC 更多依赖 per-tile/group/token flag。
+- 后续拆 barrier 时，若确实需要 AIV 内部阶段边界，可用 `all_vector` 对应 AscendC 的 AIV-only `SyncAll<true>`（如 MTE 的 quant/route、routed→shared 边界）；但按 §6 的实测约束，small shape 上 `all_vector` 可能更慢，且目标方向仍是优先用轻量 flag/counter 替代粗粒度 `all` 屏障，而不是无条件把所有 `all` 换成 `all_vector`。
