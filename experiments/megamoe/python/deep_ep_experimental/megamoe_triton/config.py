@@ -190,6 +190,8 @@ class TritonPlanConfig:
 
         max_mblocks = (max_recv_rows + 63) // 64 + local
         max_shared_mblocks = MAX_SHARED_EXPERTS * ((b_cap + 31) // 32)
+        pack_ready_slots = e * ((h + 1023) // 1024)
+        pipe_extra_slots = PIPE_EXTRA_SLOTS + pack_ready_slots + e + 2 * p
         symmetric = {
             "count_matrix_bytes": p * p * local * 8,
             "recv_x_bytes": max_recv_rows * h,
@@ -197,9 +199,11 @@ class TritonPlanConfig:
             "recv_w_bytes": max_recv_rows * 4,
             "returned_bytes": returned_rows * h * 2,
             "flags_bytes": 3 * p * 16 * 4,  # NUM_STAGES * P slots * 16 int32
-            # Per-mblock ready counters (activation-ready, GMM2-ready).
+            # Per-mblock ready counters (activation-ready, GMM2-ready),
+            # metadata/local dispatch signals, and per-bucket/per-hidden-tile
+            # Pack/Scatter ready plus per-source/destination table epochs.
             "pipe_flags_bytes": (
-                2 * max_mblocks + max_shared_mblocks + PIPE_EXTRA_SLOTS
+                2 * max_mblocks + max_shared_mblocks + pipe_extra_slots
             ) * 16 * 4,
         }
         symmetric_required = sum(symmetric.values())
