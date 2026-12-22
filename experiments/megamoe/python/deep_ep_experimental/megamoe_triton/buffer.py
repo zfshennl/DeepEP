@@ -114,6 +114,13 @@ class TritonSymmBuffer:
         self.max_shared_mblocks = MAX_SHARED_EXPERTS * (
             (int(cfg.B_cap) + 31) // 32
         )
+        pack_ready_slots = int(cfg.num_experts) * ((self.hidden + 1023) // 1024)
+        pipe_extra_slots = (
+            PIPE_EXTRA_SLOTS
+            + pack_ready_slots
+            + int(cfg.num_experts)
+            + 2 * self.world_size
+        )
 
         shapes = [
             ("count_matrix", (self.world_size, self.world_size, self.local_experts), torch.int64),
@@ -128,7 +135,7 @@ class TritonSymmBuffer:
                     (
                         2 * self.max_mblocks
                         + self.max_shared_mblocks
-                        + PIPE_EXTRA_SLOTS
+                        + pipe_extra_slots
                     )
                     * SIGNAL_STRIDE,
                 ),
