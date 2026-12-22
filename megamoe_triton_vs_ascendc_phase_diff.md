@@ -9,12 +9,11 @@
 > `RoutedGmm1` → `RoutedActivation` → `RoutedGmm2` → `Combine` → `Reduce/Finalize`
 > `gate/up`、`BF16 round`、`MXFP8 quant`、`E8M0 scale`、`M256 group / MBlock`、`TileM/TileN/TileK`、`L1/L0 double buffer`、`UnitFlag`、`FIX drain`。
 >
-> **2026-12-22 状态**：本文 §1–§4 的“当前 `fused.py`”已反映 M6/M7 后的实现状态
-> （SharedGmm1 与 Phase A metadata 重叠、barrier 4 已由本地 dispatch-ready flag
-> 替代、type0 跳过 `packed_w/recv_w`、AIV0 顺序为
-> `RoutedActivation → SharedActivation → Gmm2 serialize`）。§6 演进目标以
-> AscendC URMA 写法对齐为第一目标，§7 结论不变（不引入 MTE WAVE）；§8 给出
-> SyncAll 与 `sync_block_all` 的对应关系。
+> **2026-12-22 状态**：本文 §1–§4 保留 M6 基线分析；当前已回到有 `scope` 的
+> **M7 版**（`HEAD 1c03a52`，已 rebase 到 main），其最新差异复核见 **§9**
+> （barrier 1/3 已移除、SharedGmm1/Activation 已加 block-local event、metadata→scatter→pack→dispatch
+> 已事件化等，均以 §9 为准）。§6 演进目标仍以 AscendC URMA 写法对齐为第一目标，
+> §7 结论不变（不引入 MTE WAVE）；§8 给出 SyncAll 与 `sync_block_all` 的对应关系。
 
 ---
 
@@ -509,7 +508,12 @@ WAVE 不是 AscendC 的通用最优结构，而是 MTE 主路径的实现选择�
 - AscendC `SyncAll<true>()`：**AIV-only** 屏障，只同步所有 AIV，AIC 不参与。
 - Triton `ext.sync_block_all("all", event)` ↔ **`SyncAll<false>()`**（AIC + AIV 全本地）。
 - Triton `ext.sync_block_all("all_vector", event)` ↔ **`SyncAll<true>()`**（仅 AIV 全向量核同步）。
-- 当前 `fused.py` 里的 barrier 0/2/1/3/5 都只用了 `"all"`，尚未使用 `"all_vector"`；后者是 Triton 侧已有的 AIV-only 同步能力，之前“没有等价物”的说法应更正为“语义上有等价物，但当前实现未使用”。
+- M6 基线曾有 barrier 0/2/1/3/5；当前 M7 已移除 barrier 1/3（改为
+  `TABLE_*_READY` / `SCATTER_READY` / `PACK_READY` / `drop-in dispatch-ready` 与
+  `SHARED_GMM1_EVENT` 事件驱动），只保留 barrier 0（BF16 quant）、2（可选并行
+  histogram）和 5（Phase D→Finalize）；这些 barrier 仍全部是 `"all"`，尚未使用
+  `"all_vector"`。后者是 Triton 侧已有的 AIV-only 同步能力，之前“没有等价物”的
+  说法应更正为“语义上有等价物，但当前实现未使用”。
 
 > API 参考：`~/triton/triton-ascend`（`third_party/ascend/AscendNPU-IR/docs/source/zh_cn/developer_guide/conversion/triton_interface.md`、
 > `docs/zh/python-api/_ascend_constraints.py`、`third_party/ascend/language/cann/extension/core.py`）。
@@ -537,18 +541,309 @@ WAVE 不是 AscendC 的通用最优结构，而是 MTE 主路径的实现选择�
 
 ### 8.3 映射到 Triton 的 Phase 边界
 
+> M6 基线曾有 barrier 1（`Phase A → Phase B`）和 barrier 3（`Phase B → Phase C`）；
+> 当前 M7 已移除这两处（改为 `TABLE_*_READY` / `SCATTER_READY` / `PACK_READY` /
+> `SHARED_GMM1_EVENT` 等事件），下表中 barrier 1/3 两行仅保留作历史对照。
+> M7 行号更新为 barrier 0: `fused.py:1741`、barrier 2: `fused.py:1759`、
+> barrier 5: `fused.py:1927`。
+
 | Triton 位置 | 对应 AscendC 语义 | 说明 |
 |---|---|---|
-| `Phase 0 → Phase A` 的 `sync_block_all("all", 0)`（`fused.py:1597`） | 最接近 URMA SyncAll #1（`route_prepare.hpp:543`）/ MTE input prep 后 `SyncAll<false>`（`arch35.hpp:1263`） | 都覆盖输入量化后的边界；但 AscendC 还把 flag reset、route count 等放在该屏障之前，Triton 的 `zero pipe_flags` 放在 Phase B |
-| `Phase A` 内 histogram 后的 `sync_block_all("all", 2)`（`fused.py:1615`） | 无单独 AscendC SyncAll 对应；最接近 `PrepareDeviceRoutesAivOnly` 的 AIV 软件 barrier（`kLocalFlagAivRouteSync1`）或 URMA SyncAll #1 内的计数阶段 | Triton 单独为 `PARALLEL_HISTOGRAM` 加全核屏障；AscendC 的 histogram/count 合并在 route prepare 阶段 |
-| `Phase A → Phase B` 的 `sync_block_all("all", 1)`（`fused.py:1664`） | 最接近 URMA SyncAll #2（`route_prepare.hpp:551`），但不等价 | AscendC SyncAll #2 在 `RouteExpertPrefix` 后、`RouteExchange` 前；Triton barrier 1 还额外等完全部 `SharedGmm1` + metadata tables/scatter。URMA 的 `SharedGmm1` 完成靠 per-tile `sharedGmm1Done`，不是 SyncAll |
-| `Phase B → Phase C` 的 `sync_block_all("all", 3)`（`fused.py:1681`） | 无直接对应；最接近 URMA `ProcessRouted` 的 startup `TraceLocalSync(0)`（`mega_moe_urma.hpp:104`） | AscendC Pack/Dispatch 按 CV 流式重叠；startup join 只覆盖前 2 轮 Pack，不是“全部 Pack 完成”屏障，`ProcessShared` 更无对应 SyncAll |
-| `Phase D → Phase H` 的 `sync_block_all("all", 5)`（`fused.py:1786`） | 部分对应 MTE AIV-only `SyncAll<true>`（`arch35.hpp:1392` / `wave_a8w8.hpp:976`）和 URMA Reduce 前的依赖等待，但不等价 | AscendC 该处是 AIV-only，且 MTE 在 shared GMM2 之前；Triton 是 AIC+AIV 全核，且在 `SharedGmm2`/Combine 之后。URMA Reduce 按 token/group 等 `sharedRoutedOutput`/combine 依赖，无全核 SyncAll |
-| `Phase H` 内 peer combine flag 的 `dl.wait`（`fused.py:1432-1443`） | 对应 `CrossRankSyncInWorldSize` 的跨 rank 握手部分（`mega_moe_utils.hpp` + 其中 `SyncAll<true>`） | Triton 是 per-peer `dl.wait(acquire)`；AscendC 握手后还会做一次 AIV-only `SyncAll<true>`，Triton 当前没有这层本地 AIV 屏障 |
+| `Phase 0 → Phase A` 的 `sync_block_all("all", 0)`（`fused.py:1741`） | 最接近 URMA SyncAll #1（`route_prepare.hpp:543`）/ MTE input prep 后 `SyncAll<false>`（`arch35.hpp:1263`） | 都覆盖输入量化后的边界；但 AscendC 还把 flag reset、route count 等放在该屏障之前，Triton 的 `zero pipe_flags` 放在 Phase H（barrier 5 之后） |
+| `Phase A` 内 histogram 后的 `sync_block_all("all", 2)`（`fused.py:1759`） | 无单独 AscendC SyncAll 对应；最接近 `PrepareDeviceRoutesAivOnly` 的 AIV 软件 barrier（`kLocalFlagAivRouteSync1`）或 URMA SyncAll #1 内的计数阶段 | Triton 单独为 `PARALLEL_HISTOGRAM` 加全核屏障；AscendC 的 histogram/count 合并在 route prepare 阶段 |
+| `Phase A → Phase B` 的 `sync_block_all("all", 1)`（M6 历史，M7 已移除） | 最接近 URMA SyncAll #2（`route_prepare.hpp:551`），但不等价 | AscendC SyncAll #2 在 `RouteExpertPrefix` 后、`RouteExchange` 前；M6 barrier 1 还额外等完全部 `SharedGmm1` + metadata tables/scatter。URMA 的 `SharedGmm1` 完成靠 per-tile `sharedGmm1Done`，不是 SyncAll |
+| `Phase B → Phase C` 的 `sync_block_all("all", 3)`（M6 历史，M7 已移除） | 无直接对应；最接近 URMA `ProcessRouted` 的 startup `TraceLocalSync(0)`（`mega_moe_urma.hpp:104`） | AscendC Pack/Dispatch 按 CV 流式重叠；startup join 只覆盖前 2 轮 Pack，不是“全部 Pack 完成”屏障，`ProcessShared` 更无对应 SyncAll |
+| `Phase D → Phase H` 的 `sync_block_all("all", 5)`（`fused.py:1927`） | 部分对应 MTE AIV-only `SyncAll<true>`（`arch35.hpp:1392` / `wave_a8w8.hpp:976`）和 URMA Reduce 前的依赖等待，但不等价 | AscendC 该处是 AIV-only，且 MTE 在 shared GMM2 之前；Triton 是 AIC+AIV 全核，且在 `SharedGmm2`/Combine 之后。URMA Reduce 按 token/group 等 `sharedRoutedOutput`/combine 依赖，无全核 SyncAll |
+| `Phase H` 内 peer combine flag 的 `dl.wait`（`fused.py:1565-1585` 附近） | 对应 `CrossRankSyncInWorldSize` 的跨 rank 握手部分（`mega_moe_utils.hpp` + 其中 `SyncAll<true>`） | Triton 是 per-peer `dl.wait(acquire)`；AscendC 握手后还会做一次 AIV-only `SyncAll<true>`，Triton 当前没有这层本地 AIV 屏障 |
 | `Phase H` 结束 | 对应 URMA 最终 `TraceLocalSync(3)`（`mega_moe_urma.hpp:148/272`） | AscendC 在 Reduce/Quiet 后做最终 AIC+AIV 本地 join 再写 epoch/返回；Triton 没有 kernel 内最终 join，依赖 kernel launch 结束隐式完成 |
 
 ### 8.4 结论
 
 - **Triton 具备两种同步语义**：`sync_block_all("all", event)` ≈ AscendC `SyncAll<false>()`，`sync_block_all("all_vector", event)` ≈ AscendC `SyncAll<true>()`。
-- 当前 `fused.py` 的所有 phase barrier 都是全核 `"all"`，因此整体强于 AscendC 的局部同步语义；尤其 barrier 1/3/5 在 AscendC URMA 中都没有直接的全核 SyncAll 对应，AscendC 更多依赖 per-tile/group/token flag。
+- M6 的所有 phase barrier 都是全核 `"all"`；M7 已去掉 barrier 1/3，只保留 barrier 0/2/5，但仍全部用 `"all"`。整体同步强于 AscendC 的局部同步语义；barrier 5 在 AscendC URMA 中没有直接的全核 SyncAll 对应，AscendC 更多依赖 per-tile/group/token flag。
 - 后续拆 barrier 时，若确实需要 AIV 内部阶段边界，可用 `all_vector` 对应 AscendC 的 AIV-only `SyncAll<true>`（如 MTE 的 quant/route、routed→shared 边界）；但按 §6 的实测约束，small shape 上 `all_vector` 可能更慢，且目标方向仍是优先用轻量 flag/counter 替代粗粒度 `all` 屏障，而不是无条件把所有 `all` 换成 `all_vector`。
+
+---
+
+## 9. 当前有 scope 版本（M7，rebase main 后）与 AscendC 的差异复核
+
+> 对象：`HEAD 1c03a52 [DEV] M7` 的 `fused.py`（有 `ext.scope(core_mode="cube"/"vector")`、
+> 手动 `ext.sync_block_set/wait` 与 `ext.sync_block_all("all", event)`；已经回到有 scope 实现，不再使用
+> no-scope 版本）。以下以 AscendC URMA `ProcessShared`（W8A8 共享路径）为主参考，并标注 MTE A8W8 差异。
+>
+> §1–§4 是 M6 基线描述；M7 已经发生变化的部分以本节为准。
+
+### 9.1 M7 已对齐 / 相对 M6 已改善（不要按旧 §1–§4 重复回退）
+
+1. **barrier 1 / barrier 3 已移除**：
+   - M7 kernel 只保留 `sync_block_all("all", 0)`（BF16 输入量化）、
+     `sync_block_all("all", 2)`（可选 parallel histogram）和
+     `sync_block_all("all", 5)`（Phase D → Phase H）。
+   - metadata → tables → scatter → pack → dispatch 改为事件驱动：
+     `META_SLOT`、`TABLE_SRC_READY` / `TABLE_DST_READY`、`SCATTER_READY_BASE`、
+     `PACK_READY_BASE`。Pack 等待对应 bucket 的 scatter ready（`dl.wait` +
+     `consume_token`），Dispatch 等待 table dst + 对应 `(le, ht)` 的 pack ready
+     （`dl.wait` + `consume_token`）。
+   - 这些是 M7 相对 M6 的真实改进，不应再按旧分析把 barrier 1/3 当成当前实现。
+
+2. **SharedGmm1 ↔ SharedActivation 的 block-local 事件**：
+   - `_fused_shared_gmm1_cube` 每个 tile 在写 `shared_gate_up` 后调用
+     `ext.sync_block_set("cube", "vector", SHARED_GMM1_EVENT=12, PIPE_FIX, PIPE_MTE2)`。
+   - `_fused_shared_epilogue` 按同一 `(s, nt, mt)` task ownership 调用
+     `sync_block_wait(..., SHARED_GMM1_EVENT, ...)`，不再依赖 barrier 1；
+     SharedGmm1 可与 Phase A 的 metadata/tables/scatter/pack 重叠。
+   - SharedActivation tile 已从旧的 M32×N64 改为 M32×N128（内部 `BNV=64` 两段），
+     SharedGmm2 等待的 per-`(s,mt)` counter 期望值也改为 `cdiv(I_S, TILE_BN=128)`；
+     旧 §2 表格中的 `N64` / `cdiv(I_S,64)` 已过时。
+
+3. **SelfDispatch 与 type0 优化**：
+   - Pack 把 self 行直接写入 `recv_x/recv_sf/recv_w`，不再经过 `packed_*` 自拷贝；
+   - `TOPK_WEIGHTS_TYPE == 0` 跳过 `packed_w/recv_w` 的搬运和等待；
+   - `_fused_finalize` 仍保持 routed K 路 FP32 累加 + `routed_scaling_factor` +
+     `S` 路 shared BF16→FP32 相加 + 单次 BF16 写出，shared 不加权、不计 stats。
+
+4. **M7 的 counter 重置位置**：
+   - `pipe_flags` 的 `PIPE_SLOT_COUNT` 重置移到 Phase H（`barrier 5` 之后、
+     `_fused_finalize` 之前），由所有 `vpid` 分担 `_fused_zero_pipe_flags`；
+     依赖同一 stream 的下一次 kernel launch 看到清零结果。相比 M6 的 Phase B
+     集中清零，已改为分布式，但与 AscendC `PrepareDeviceRoutes` 在 route prepare
+     开头由 AIV 清零并 `SyncAll #1` 的时机仍不同（见 9.2）。
+
+5. **metadata 并行化现状**：
+   - M7 恢复了 `PARALLEL_HISTOGRAM`（`_fused_metadata_hist_partial` + barrier 2）
+     与 `PARALLEL_SCATTER`（`_fused_metadata_scatter`）；`_fused_metadata_tables`
+     并行构建 `all_bucket_offsets` / `send_dest_offsets`，`_fused_metadata_scatter`
+     按 bucket 发布 `SCATTER_READY`。
+
+### 9.2 当前仍与 AscendC 未对齐的差异
+
+#### A. Phase / SyncAll / 屏障层
+
+1. **仍有 `sync_block_all("all", 5)` 全核 barrier**
+   - M7 在 Phase D（Cube GMM1/GMM2/SharedGmm2，AIV0 activation/serialize，
+     AIV1 combine_send）结束后执行 `sync_block_all("all", 5)`，之后才进入 Phase H
+     finalize。
+   - AscendC URMA 的 `ProcessShared` 没有这种全核 finalize barrier：
+     `SharedGmm2` 通过 per-group `sharedRoutedOutput[group]` 发布完成，
+     `ReduceGeneric<FuseShared>` 按 token 依赖和 per-group shared counter 直接与
+     shared 结果融合；MTE 路径也只有 AIV-only `SyncAll<true>`（在 routed stages/
+     export counts 之后、shared GMM2/output 之前）和跨 rank handshake，而不是
+     AIC+AIV 全核 barrier。
+   - 影响：routed combine、SharedGmm2 和 finalize 无法按 token/group 重叠，
+     finalize 必须等所有块/所有阶段全部结束。
+
+2. **barrier 0/2 仍是全核 `"all"`，且语义位置不同**
+   - `sync_block_all("all", 0)` 仅用于 BF16 input quant（vector 工作量），但同步了
+     Cube 核；AscendC 的 URMA `PrepareDeviceRoutes` 把 quant/dequant、flag reset、
+     route count 放在 **SyncAll #1** 一个边界内，MTE 解码路径另有 AIV-only
+     `SyncAll<true>`。
+   - `sync_block_all("all", 2)` 仅为 vector histogram 的完成，仍同步 AIC；AscendC
+     对应的是 AIV-only 同步/route prepare 内部阶段，且没有单独的 all-core hist barrier。
+   - 当前实现仍未使用 `"all_vector"`（语义上 ≈ `SyncAll<true>`）；虽然 small shape
+     实测 `all_vector` 可能更慢（§6），但这里应明确是保留还是替换，不能把全核
+     barrier 当成与 AscendC 对齐的等价物。
+
+3. **终态本地 join / reset 时机**
+   - AscendC URMA 在 route prepare 有 2 次 `SyncAll<false>`（或 decoupled BF16 的
+     AIV software barrier），收尾有 `TraceLocalSync(3)`（`SyncAll<false>`）后才
+     写 epoch 返回；MTE 需要时用 `SyncAll<true>`。
+   - M7 没有 kernel 内终态 join；reset 在 `barrier 5` 之后、finalize 之前做，
+     依赖 kernel 完成/同 stream 顺序保证下一次调用看到清零；这和 AscendC 的
+     “route prepare 开头分布式 reset + SyncAll #1”时机不同，需确认：
+     - 下一次 invocation 的首个 vector worker 是否可能早于上一轮 kernel 完成？同 stream
+       下由 launch 顺序保证，单独看是成立；
+     - 但 `pipe_flags` 中很多 slot 被 Phase A/Phase C 的 event 使用，reset 位置和
+       AscendC `localFlags` / `sharedGmm1Done` 等 per-invocation 清零点应一一记录。
+
+#### B. Shared 专家路径（SharedGmm1 / SharedActivation / SharedGmm2）
+
+4. **SharedActivation 仍在 AIV0 串行链且排在 RoutedActivation 之后**
+   - M7 Phase D 中 AIV0 顺序：
+     `RoutedActivation (_fused_gmm1_epilogue_pipe)` →
+     `if S>0: SharedActivation (_fused_shared_epilogue)` →
+     `Gmm2 serialize (_fused_gmm2_serialize)`。
+   - AscendC URMA 中 `SharedActivationState.TryOne` 在 AIV1 的
+     `RunCooperativeAiv1` 中按 per-tile `sharedGmm1Done[groupTile]` 低优先级轮询，
+     与 Pack / Dispatch / Reorder / Combine 交错，不占 AIV0 的 routed activation
+     串行链；MTE 路径在 wave 中由 `TryRunSharedExpertActivation` 抢占式插入。
+   - 当前虽然已有 `SHARED_GMM1_EVENT` block-local event，但 SharedActivation 仍要等
+     routed activation 全部完成才运行，shared GMM2 也要等 Gmm2 serialize 之后的
+     AIV0 控制流；这是与 AscendC 角色/优先级不一致的主要残差（§6 已列为 P0）。
+
+5. **SharedGmm1 完成用单一 event id 复用，缺少 per-tile 完成 flag / FIX drain**
+   - M7 的 `_fused_shared_gmm1_cube` 所有 shared tile 复用同一个
+     `SHARED_GMM1_EVENT=12` 做 `sync_block_set`，AIV0 在 Phase D 才逐 tile
+     `sync_block_wait`；期间 Cube 可能已产生多个 tile 的 set。
+   - AscendC 是每个 `(group,tile)` 写独立 GM `sharedGmm1Done[groupTile]=1`，
+     且 `SharedOutputBackend<First>` 在 FIX drain（`WaitFlag<FIX_S>`）之后才发布；
+     Triton 需要确认 HIVM intra-block event 的计数深度/背压语义是否支持这种
+     “Phase A 大量 set、Phase D 才逐 tile wait”，否则存在事件计数溢出/发布早于
+     FIX store 完成的风险；更稳妥的是对齐 AscendC 的 per-tile done flag 或确保
+     FIX drain 后再 set。
+
+6. **SharedGmm2 完成仍未按 group 发布，依赖 barrier 5**
+   - M7 `_fused_shared_gmm2_cube` 虽在每 `(s,mt)` tile 前等待
+     `SHARED_BASE + s*m_tiles + mt` 的 activation counter 达到
+     `cdiv(I_S, TILE_BN=128)`（这是 per-M32 block 粒度，比 AscendC per-M256 group
+     更细），但每个 shared GMM2 tile 完成后没有发布 `sharedRoutedOutput[group]`
+     或等价 per-group 完成计数；只能在 Phase D 结尾靠 `barrier 5` 保证全部完成。
+   - AscendC `SharedOutputBackend<false>::Complete` 每个 N256 tile 完成
+     `AtomicAdd(sharedRoutedOutput[group],1)`，`ReduceGeneric<FuseShared=true>`
+     按 token 所属 M256 group 等 `sharedRoutedOutput[group] == H/256`，因此
+     shared GMM2 与 routed reduce 可重叠；M7 的 barrier 5 + Phase H 做不到。
+
+7. **Shared 逻辑 task/tile 粒度与 AscendC 的差异仍然存在**
+   - M7：SharedGmm1 `BM32×N128`、SharedActivation `BM32×N128`（内部 32×64 两段）、
+     SharedGmm2 `BM32×N128`、SharedGmm2/Activation 的 K 轴
+     `pad_blocks=ceil64(I_S)*2`、`pad_k=pad_blocks*32`（即 K pad 到 64 的倍数），
+     宿主对 `I_s` 不足 64 生成 pad_w2。
+   - AscendC URMA：SharedGmm1/2 是 `M256 group`、`TileN=256`、完整 K 在 CATLASS
+     内 L1/L0 double-buffer/UnitFlag 执行；SharedActivation 是 `M128 slice × N256`
+     逻辑 task、内部 `64×N256` 子块；AscendC 要求 `I_s % 256 == 0`。
+   - AscendC `SharedGmm1` 的 gate/up 是两个独立 `Projection`（N256 gate 后 N256 up），
+     Triton 是同一 K loop 内共享 `x_tile` 的双 `tl.dot_scaled` 累加器；数值等价但
+     内存访问/流水不同。
+   - M7 仍用 `task_id % GRID`，没有 AscendC `FirstOwnedComputeTile` +
+     GMM1 反向 residue / GMM2 group phase 旋转；SharedGmm2 task 顺序 `(s,mt,nt)`
+     与 SharedGmm1/epilogue 的 `(s,nt,mt)` 也不同（当前无依赖所以功能正确，但若
+     后续增加 per-tile `sharedGmm1Done`/group ready 标志需统一到 `SharedTaskAt`）。
+
+8. **SharedAdd / Finalize 仍不是 AscendC 的 Reduce 融合**
+   - M7 Phase H 在 barrier 5 后由所有 vector worker 做
+     `B * ceil(H/1024)` 个 task：按 `k=0..K-1` 固定顺序 FP32 累加 `returned`（type0
+     乘权），乘 `routed_scaling_factor`，再 `s=0..S-1` 加 `shared_out[s]`，一次 BF16
+     写出；`pid==0` 更新 `stats`。
+   - AscendC URMA `ReduceGeneric<S, FuseShared=true>` 按 token 等待 routed 依赖和
+     所属 group 的 `sharedRoutedOutput == H/256`，把 shared 直接累加进同一个 Reduce
+     循环；MTE 路径在 `UnpermuteTokens` 中按 token 等 per-group GMM2 counter 并循环
+     `sharedExpertIdx`。M7 的 FP32 顺序/单次 BF16 写法一致，但**屏障、等待粒度、
+     执行角色**不一致。
+
+#### C. Routed 计算与通信流水
+
+9. **Routed GMM1/GMM2 仍是“先全部 GMM1 再全部 GMM2”，没有 `ComputeBatchTask` 交错**
+   - M7 Cube scope 顺序：`_fused_gmm1_cube`（全部 expert）→ `_fused_gmm2_cube`
+     （全部 expert）→ `_fused_shared_gmm2_cube`。GMM2 内部保留 per-mblock 等待
+     `pipe_flags[mb] == cdiv(I_R,TILE_BN)`，但同一个 AIC 不会在 GMM2 批次之间
+     穿插后续 GMM1 批次。
+   - AscendC URMA 用 host 规划的 `ComputeBatchTask`（GMM1/GMM2 batch 交错）+
+     lookahead 在 `RunCubeAndPrologue` 中连续调度，`RunComputeFragment` 只按
+     fragment 等 `inputScaleDone` / `activationDone`；MTE 用 wave 交错
+     GMM1/GMM2/Combine。M7 没有等价的 batch 级交错调度。
+
+10. **AIV0/AIV1 角色与 AscendC 仍不一致**
+    - M7：
+      - AIV0：metadata leader（pid0 sub0）、tables/scatter/pack 的一部分、
+        `DispatchSend`、`RoutedActivation`、`SharedActivation`、`Gmm2 serialize`；
+      - AIV1：pack 的一部分、`CombineSend`（仅 AIV1）；
+      - 没有 `RunCooperativeAiv1` 的单循环优先级轮询，也没有 AIV1 的
+        `SharedActivationState.TryOne` / Reorder。
+    - AscendC URMA：AIV1（通信 worker + helpers）负责 Pack/Dispatch/Reorder/
+      Combine/SharedActivation 的协作轮询，AIV0 负责 route summary/paired prologue/
+      Reduce；MTE 路径也按 AIV role 切分。M7 把两条 activation 和 serialize 全部
+      串行放在 AIV0，是后续结构对齐的首要差异。
+
+11. **Routed GMM1→Activation→GMM2 / Combine 的完成粒度**
+    - M7 已有：
+      - GMM1 cube 每 tile `sync_block_set(event14, PIPE_FIX, PIPE_MTE2)`，AIV0
+        `_fused_gmm1_epilogue_pipe` 按相同 task 顺序 `sync_block_wait`；
+      - GMM2 cube 每 tile `sync_block_set(event13)`，AIV0 `_fused_gmm2_serialize`
+        按相同 task 顺序 `sync_block_wait`，然后 quiet MTE + per-mb counter ADD；
+      - AIV1 `_fused_combine_send` 按 `(src,le,mt)` 等 G2 counter（`dl.wait` acquire
+        + `consume_token`），remote 用 `putmem_nbi` + quiet + `dl.notify`，self
+        用本地 vector copy。
+    - 与 AscendC 的差异：
+      - AscendC AIC 与配对 AIV1 通过 direct FIX mailbox / `RoutedCompletionConsumer`
+        消费 GMM1/GMM2 输出（输出直接进入 AIV1 UB 或被 reorder），并有
+        `TileCompletion` 延迟一拍 FIX drain；M7 通过 GM workspace + block-local
+        event + AIV0 中转，AIV0 承担 serialize 中继（且 AIV0 只有 sub0）；
+      - AscendC `gmm2Done`/Reorder/Combine 按 fragment/group/cv 语义发布，M7 是
+        per-M64-mblock `G2_BASE + mb` counter；self combine 仍由 AIV1 从
+        `routed_out` 拷贝到 `returned`，AscendC 注释/SelfCombine 预留表示 self
+        return 可由 GMM2 直接写（减少一次中转）；
+      - M7 G2 完成和 shared 完成都受 Phase D barrier 5 约束，无法像 AscendC
+        Reduce/Unpermute 那样按 token/group 提前开始消费。
+      - M7 的 `event14/event13` 同样按 tile 复用单 event id；需要确认 intra-block
+        event counter 深度/背压语义与 AscendC per-tile flag 的差别（见第 5 点）。
+
+#### D. Metadata / Pack / Dispatch 协议
+
+12. **Metadata 仍由单 leader `_fused_metadata` 串行部分收口**
+    - `_fused_metadata`（`(pid==0) & (sub==0)` 唯一执行）负责 count exchange、
+      recv_counts/expert_offsets/source_offsets/send_counts/bucket_offsets/mblock_offsets
+      的串行生成，完成后写 `META_SLOT`；其他 vector worker 通过
+      `sh.signal_wait_until(pipe_flags + META_SLOT*STRIDE, CMP_EQ, epoch)` 等待。
+    - 虽然 M7 有 `_fused_metadata_hist_partial`（`PARALLEL_HISTOGRAM` 时 vector
+      partial histogram + `barrier 2`）以及 `_fused_metadata_tables` 并行化
+      `all_bucket_offsets/send_dest_offsets`、并行 scatter，但 **count/offset 主链仍
+      是单核串行**；AscendC `PrepareDeviceRoutes` 由 AIV workers 执行
+      `RouteOwnedExperts`，leader 只做 `RouteExpertPrefix`，并配合 SyncAll #1/#2。
+    - `META_SLOT` 的等待是 raw `sh.signal_wait_until`（无 `dl.wait` acquire /
+      `consume_token`），与 M7 新加的 table/scatter/pack wait 使用 `dl.wait` +
+      token 的方式不一致；需要确认后续 `count_matrix`/tables 读取的可见性与编译
+      重排安全性（AscendC 用显式 `WaitComputeFlag`/cache bypass 屏障）。
+
+13. **Pack 任务粒度仍偏粗，且没有 AscendC 的按行/CV 均分**
+    - `_fused_pack_ready_tiles` task 数为 `E_TOTAL * PACK_H_TILES`（`E_TOTAL=P*L`，
+      `PACK_H_TILES=ceil(H/1024)`）；每个 task 在内部 `for r0 in range(0, count, BM)`
+      串行处理整个 `(dst,le)` bucket 的所有行。
+    - 当 E 小或 H≤1024 时只有很少 vector worker 有 Pack 工作（例如 smoke E=8、
+      H=1024 → 8 个 task，而 `GRID_V` 为 56/64），与大 B/高 H 时负载不均；
+      AscendC `PackOneRound` 把每轮虚拟行区间通过 `PackPartitionBegin` 均分给
+      vector workers，并发布 per-peer/CV 的 `PackReadyFlag(peer,cv)` 行计数。
+    - AIV0 同一控制流先跑完分配给自己的 Pack task 再进入 DispatchSend，AIV1 则直接
+      进入 CombineSend；Dispatch 对每个 dst 还必须等所有 worker 的该 dst 全部
+      `(le,ht)` Pack ready，因此只有有限重叠。AscendC 是 `RunCooperativeAiv1` 中
+      Pack/Dispatch 有界 quantum 交错，Pack 完成一个 CV 即可 `TryDispatch` 发送。
+
+14. **Dispatch 等待粒度是整 dst 的所有 bucket × 所有 hidden tile，不是 per-CV/row**
+    - `_fused_dispatch_send` 对每个 `dst` 先等 `TABLE_DST_READY[dst]`，再等
+      `le=0..L-1, ht=0..PACK_H_TILES-1` 的全部 `PACK_READY_BASE + b*PACK_H_TILES+ht`
+      （`dl.wait` acquire + token），才发起该 dst 的 UDMA put；且发送循环按 `le`
+      顺序整 bucket 发送。
+    - AscendC `CooperativePeer::TryDispatch`/`PackReadyFlag` 按 per-peer/CV chunk
+      等待行就绪，达到就绪行后即发一个 CV chunk（多 CV 合并有 `kMaxPutBytes`
+      上限），Pack 与 Dispatch 真正流式重叠；M7 的 per-(b,ht) ready 保证了正确性，
+      但粒度仍粗于 AscendC，且 `dst==RANK` self 分支还额外等全部 le/ht 后 quiet +
+      `LOCAL_DISPATCH_SLOT` epoch SET。
+
+15. **Combine 粒度与 self copy**
+    - M7 AIV1 `_fused_combine_send` 按 `src` 等 `TABLE_SRC_READY`（`dl.wait` acquire
+      + `consume_token(all_bucket_offsets)`），再按 `(le, mt)` 等 G2 counter
+      （`dl.wait` acquire + `consume_token(gmm2_out)`），remote 用 `putmem_nbi`，
+      self 用 `ROW_CHUNK=16, BH=256` 的本地向量 copy；这是 M5/M6 的流式 combine。
+    - AscendC URMA 是 `CooperativePeer::TryCombine` + `DirectReorderWork`/
+      `ConsumeIssuedReorders`，按 peer/CV span 重排/发送，self return 由 GMM2 直接
+      写/不经过 self reorder；MTE 路径使用 wave Combine。M7 没有 self 直写优化，
+      combine 也只覆盖 AIV1（sub1），未实现 AIV1 cooperative Pack/Dispatch 交错。
+
+#### E. 数据布局 / 数值 / 能力差异（§5 仍然有效）
+
+16. **数值/量化差异未变**：
+    - SwiGLU：Triton `clip(-gate, -80, 80)` 后 `gate/(1+exp)*up`；
+      AscendC URMA `SeparateSigmoid` 直接 `Exp(-gate)`，`sigmoid=1/den`，
+      `gate*sigmoid*up`，且无 ±80 clip（非逐位一致）；
+    - MXFP8 quant：AscendC BF16 指数位 + reciprocal scale BF16 乘 + CAST_RINT/SAT；
+      Triton FP32 `log2/exp2` + clamp ±448；特殊值/NaN/Inf/scale=0 边界需对拍；
+    - 共享权重布局：Triton host 转置为 `[S,K,N]` + N-major scale，`I_s` 不足 64 生成
+      pad_w2/pad_w2_scale，kernel 用 `pad_k/pad_blocks`；AscendC URMA 是原始 ND
+      `[N,K]` column-major 直接加载，无转置、`I_s % 256 == 0`；
+    - BF16 输入：M7 全 `vpid` 量化一次到 `x_fp8_ws/x_sf_ws`（比 no-scope 的重复量化
+      正确得多），但仍不是 AscendC MTE 的 quant communication-record 布局 +
+      `PrepareSharedExpertInput` 拆分拷贝；URMA W8A8 shared 则直接读 `x/xScale`。
+    - 能力面：Triton 支持 `S≤8`、独立 `I_s`（32 对齐）、`routed_scaling_factor`、
+      type1 跳过 packed_w、kernel 内 stats；AscendC URMA `ProcessShared` 为
+      `S≤1`，BF16 shared/W4A8 shared 变体不在 Triton 当前路径。
+
+### 9.3 对齐优先级（沿用 §6 的分类）
+
+1. **先解 A/B 的严重结构差异**：去掉/迁移 `barrier 5`（对齐 per-group
+   `sharedRoutedOutput` + Reduce/Finalize 融合），把 SharedActivation 与
+   routed activation 移出 AIV0 串行链，按 AscendC 角色拆分到 AIV1；
+2. **再对齐共享/路由的细粒度完成协议**：SharedGmm1 per-tile done flag（或确认
+   event counter + FIX drain 语义）、SharedGmm2 per-group completion、Routed
+   GMM1/GMM2 batch 交错 `ComputeBatchTask`、direct reorder/self-return；
+3. **最后处理 D/E 的协议与负载**：Pack 按行/CV 均分 + per-CV ready 行计数、
+   Dispatch 按 CV/row 流式、metadata 分布式 count/prefix、`task_id % GRID` →
+   `FirstOwnedGroupTile`/group phase 旋转，以及 §5/§6 已列出的 tile 粒度与数值
+   对齐项（`all_vector`、M32×N128 vs M256×N256 等）。
