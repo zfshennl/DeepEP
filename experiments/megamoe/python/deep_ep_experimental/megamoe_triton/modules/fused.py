@@ -2,47 +2,53 @@
 """Single-launch fused W8A8/W4A8-expanded MegaMoE kernel.
 
 This module converges the verified M1/M2 module logic into one mixed Cube/Vector
-Triton kernel launch.  Explicit ``scope(core_mode=...)`` regions separate the
-roles and ``sync_block_all("all", event)`` provides the per-rank phase barrier.
+Triton kernel launch in ordinary auto-CV style: there are no explicit
+``scope(core_mode=...)`` regions and no manual ``sync_block_*`` barriers.  Cube
+work is expressed directly with ``tl.dot_scaled`` and vector work uses
+``ext.sub_vec_id()`` for task/role assignment (``vpid = pid * 2 + sub``).  The
+compiler automatically inserts cross-core synchronization for Cube/Vector GM
+dependencies; vector waits are anchored to the VECTOR core and sentinel/touch
+dependencies gate the Cube phases without explicit block barriers.
+
 All inter-rank data exchange keeps the M2 protocol: 64-byte epoch signal slots,
-UDMA ``putmem_nbi`` + ``quiet_lowlevel`` + ``dl.notify``, and
-``dl.wait`` + ``consume_token`` before reading remote payloads.
+UDMA ``putmem_nbi`` + ``quiet_lowlevel`` + ``signal_op``, and vector-core
+ACLSHMEM waits before reading remote payloads.
 
 M5 optimization keeps the single-kernel contract while following the phase
 diff priority order:
-* GMM1 -> activation -> GMM2 tile pipeline: Cube GMM1 tiles hand off to the
-  paired AIV0 through block-local sync events, AIV0 quantizes activation and
-  advances per-mblock counters, and Cube GMM2 waits per-mblock activation
-  readiness; per-GEMM BK (GMM1 up to 512, GMM2 up to 256) reduces dot_scaled
-  scalar call count.
-* Metadata and dispatch prep: metadata exchange is followed by a parallel
-  per-bucket scatter (scalar bucket scan for small plans, chunked cumsum for
-  large plans) behind a local metadata-ready signal; count-row UDMA puts are
-  issued before peer quiet/notify; pack uses wider 1024-column vector tiles.
+* GMM1 -> activation -> GMM2 pipeline: Cube GMM1 tiles hand off to the routed
+  epilogue through automatic CV sync, AIV0 quantizes activation and advances
+  per-mblock counters, and Cube GMM2 waits per-mblock activation readiness via
+  a vector sentinel; per-GEMM BK (GMM1 up to 512, GMM2 up to 256) reduces
+  dot_scaled scalar call count.
+* Metadata and dispatch prep: a leader exchanges route counts; table
+  construction, scatter (scalar bucket scan for small plans, chunked cumsum for
+  large plans), pack and self-dispatch preparation are distributed across all
+  vector workers by ``vpid`` with per-task readiness epochs; pack uses wider
+  1024-column vector tiles and writes self-dispatch rows directly into recv_*.
 * Streaming combine: AIV0 serializes completed GMM2 tiles into per-mblock
   GMM2-ready counters; AIV1 waits per source/mblock and pushes or copies rows
   as soon as an mblock is ready while Cube proceeds to shared GMM2 using its
-  own shared-epilogue counters; a single barrier remains before finalize.
-* Phase overlap: shared GMM1 overlaps Phase A metadata exchange; type0
-  routes skip unused packed_w/recv_w traffic; Cube/AIV0 wait on a local
-  dispatch-ready flag instead of a global barrier before routed GMM1 so
-  remote dispatch sends overlap local GMM1; shared epilogue runs before GMM2
-  serialization so shared GMM2 starts as soon as routed GMM2 completes.
+  own shared-epilogue counters.
+* Phase overlap: shared GMM1 runs on Cube while vector workers prepare metadata
+  and dispatch; type0 routes skip unused packed_w/recv_w traffic; per-mblock
+  activation and shared-epilogue counters let later Cube work start as soon as
+  the corresponding vector phase publishes completion.
 * AscendC URMA alignment: metadata -> Scatter -> Pack -> Dispatch is
-  event-driven through scatterReady/packReady/tableSrc|DstReady epochs
-  (no phase-wide MIX barrier); SharedGmm1 publishes block-local completion
-  to its paired AIV0; Pack writes self-dispatch rows directly into recv_*
-  and skips packed_*; invocation counters are reset at the terminal local
-  join for the next launch.
+  event-driven through scatterReady/packReady/tableSrc|DstReady epochs; Pack
+  writes self-dispatch rows directly into recv_* and skips packed_*;
+  invocation counters are reset by the metadata leader at the start of each
+  launch before other workers proceed.
 """
 
 from __future__ import annotations
 
 import triton
 import triton.language as tl
-import triton_dist.language as dl
 import triton.language.extra.cann.extension as ext
 from triton_dist.language.extra import libshmem_device as sh
+from triton_dist.language.core import extern_call as _extern_call
+from triton.language import core as _tl_core
 
 from deep_ep_experimental.megamoe.numerics import (
     normalize_clamp,
@@ -63,6 +69,39 @@ _UNSET = object()
 # Cube tiles are powers of two; BN is fixed at 128 and BK adapts (64/128/256)
 # to the K-axis divisibility and workload size.  A 32-element BLOCK_K triggers
 # a dot_scaled lowering issue on this compiler, so 64 is the minimum safe BK.
+
+
+@_tl_core.builtin
+def _fused_wait_eq(sig_addr, wait_value, _semantic=None):
+    """Vector-core ACLSHMEM equality wait (auto-CV orders against cube).
+
+    ``libshmem_device.signal_wait_until`` is annotated cube_or_vector so a
+    mixed kernel duplicates it on AIC and AIV; every wait in this kernel is a
+    vector-stream operation, so anchor it to VECTOR and let the compiler's
+    automatic CV sync order the dependent GM accesses.
+    """
+    call = _extern_call(
+        "libshmem_device",
+        "",
+        [
+            sig_addr,
+            tl.cast(0, tl.int32, _semantic=_semantic),
+            tl.cast(wait_value, tl.int32, _semantic=_semantic),
+        ],
+        {
+            (_tl_core.pointer_type(_tl_core.dtype("int32")), tl.int32, tl.int32): (
+                "aclshmem_signal_wait_until",
+                tl.int32,
+            )
+        },
+        is_pure=False,
+        _semantic=_semantic,
+    )
+    call.handle.set_attr(
+        "distributed.core_type",
+        _semantic.builder.get_string_attr("vector"),
+    )
+    return call
 
 
 @triton.jit
@@ -178,25 +217,17 @@ def _fused_metadata(
     for peer in range(P):
         if peer != RANK:
             sh.quiet_lowlevel(peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
-            dl.notify(
+            sh.signal_op(
                 flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
+                epoch,
+                sh.ACLSHMEM_SIGNAL_SET,
                 peer,
-                signal=epoch,
-                sig_op="set",
             )
 
-    chain = tl.full((), 0, tl.int32)
     for peer in range(P):
         if peer != RANK:
-            token = dl.wait(
-                flags + (FLAG_BASE + peer) * SIGNAL_STRIDE_C,
-                1,
-                "sys",
-                "acquire",
-                waitValue=epoch,
-            )
-            chain = dl.consume_token(chain, token)
-    count_ptr = dl.consume_token(count_matrix, chain)
+            _fused_wait_eq(flags + (FLAG_BASE + peer) * SIGNAL_STRIDE_C, epoch)
+    count_ptr = count_matrix
 
     for le in range(L):
         c_le = tl.full((), 0, tl.int64)
@@ -462,6 +493,7 @@ def _fused_pack_ready_tiles(
     epoch,
     H,
     K: tl.constexpr,
+    BF16_INPUT: tl.constexpr,
     TOPK_WEIGHTS_TYPE: tl.constexpr,
     pid,
     GRID: tl.constexpr,
@@ -493,12 +525,8 @@ def _fused_pack_ready_tiles(
     for task in range(pid, total_tasks, GRID):
         b = task // PACK_H_TILES
         ht = task % PACK_H_TILES
-        tok_scatter = dl.wait(
-            pipe_flags + (SCATTER_READY_BASE + b) * SIGNAL_STRIDE_C,
-            1, "sys", "acquire", waitValue=epoch,
-        )
-        scatter_chain = dl.consume_token(tl.full((), 0, tl.int32), tok_scatter)
-        br = dl.consume_token(bucket_routes, scatter_chain)
+        _fused_wait_eq(pipe_flags + (SCATTER_READY_BASE + b) * SIGNAL_STRIDE_C, epoch)
+        br = bucket_routes
         count = tl.load(send_counts + b).to(tl.int32)
         base = tl.load(bucket_offsets + b).to(tl.int64)
         dst = b // L
@@ -521,17 +549,35 @@ def _fused_pack_ready_tiles(
             rows64 = rows.to(tl.int64)
             self_rows = dst_base + (r0 + r_offs).to(tl.int64)
             mask = rmask[:, None] & cmask[None, :]
-            values = tl.load(
-                x + token[:, None] * H + cols[None, :],
-                mask=mask,
-                other=0.0,
-            )
             sf_mask = rmask[:, None] & sf_h_mask[None, :]
-            sf_values = tl.load(
-                x_sf + token[:, None] * sf_total + sf_cols[None, :],
-                mask=sf_mask,
-                other=0,
-            )
+            x_ptrs = x + token[:, None] * H + cols[None, :]
+            if BF16_INPUT:
+                raw = tl.load(
+                    x_ptrs,
+                    mask=mask,
+                    other=0.0,
+                ).to(tl.float32)
+                groups = raw.reshape(BM, G, 32)
+                amax = tl.max(tl.abs(groups), axis=2)
+                e = tl.where(
+                    amax > 0.0, tl.floor(tl.log2(amax)) - 8.0, -127.0
+                )
+                e = tl.maximum(e, -127.0)
+                q = groups * tl.exp2(-e)[:, :, None]
+                q = tl.minimum(tl.maximum(q, -448.0), 448.0)
+                values = q.reshape(BM, BH).to(packed_x.dtype.element_ty)
+                sf_values = (e + 127.0).to(tl.int32).to(tl.uint8)
+            else:
+                values = tl.load(
+                    x_ptrs,
+                    mask=mask,
+                    other=0.0,
+                )
+                sf_values = tl.load(
+                    x_sf + token[:, None] * sf_total + sf_cols[None, :],
+                    mask=sf_mask,
+                    other=0,
+                )
             if self_dst:
                 tl.store(
                     recv_x + self_rows[:, None] * H + cols[None, :],
@@ -614,30 +660,20 @@ def _fused_dispatch_send(
     recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
     packed_x_u8 = packed_x.to(tl.pointer_type(tl.uint8))
     for dst in range(pid, P, GRID):
-        chain = tl.full((), 0, tl.int32)
         if dst != RANK:
-            tok_table = dl.wait(
-                pipe_flags + (TABLE_DST_READY_BASE + dst) * SIGNAL_STRIDE_C,
-                1, "sys", "acquire", waitValue=epoch,
-            )
-            chain = dl.consume_token(chain, tok_table)
+            _fused_wait_eq(pipe_flags + (TABLE_DST_READY_BASE + dst) * SIGNAL_STRIDE_C, epoch)
         for le_wait in range(L):
             b_wait = dst * L + le_wait
             for ht_wait in range(PACK_H_TILES):
-                tok_pack = dl.wait(
-                    pipe_flags
+                _fused_wait_eq(pipe_flags
                     + (PACK_READY_BASE + b_wait * PACK_H_TILES + ht_wait)
-                    * SIGNAL_STRIDE_C,
-                    1, "sys", "acquire", waitValue=epoch,
-                )
-                chain = dl.consume_token(chain, tok_pack)
-        p_x_u8 = dl.consume_token(packed_x_u8, chain)
-        p_x = p_x_u8.to(tl.pointer_type(tl.float8e4nv))
-        p_sf = dl.consume_token(packed_sf, chain)
-        p_w = dl.consume_token(packed_w, chain)
-        s_cnt = dl.consume_token(send_counts, chain)
-        b_off = dl.consume_token(bucket_offsets, chain)
-        s_dst = dl.consume_token(send_dest_offsets, chain)
+                    * SIGNAL_STRIDE_C, epoch)
+        p_x_u8 = packed_x_u8
+        p_sf = packed_sf
+        p_w = packed_w
+        s_cnt = send_counts
+        b_off = bucket_offsets
+        s_dst = send_dest_offsets
         if dst != RANK:
             for le in range(L):
                 b = dst * L + le
@@ -673,11 +709,11 @@ def _fused_dispatch_send(
                                 dst,
                             )
             sh.quiet_lowlevel(dst, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
-            dl.notify(
+            sh.signal_op(
                 flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
+                epoch,
+                sh.ACLSHMEM_SIGNAL_SET,
                 dst,
-                signal=epoch,
-                sig_op="set",
             )
         else:
             # Self rows were written directly to recv_* by Pack; only publish
@@ -706,8 +742,10 @@ def _fused_gmm1_cube(
     TILE_BN: tl.constexpr,
     TILE_BK: tl.constexpr,
     L: tl.constexpr,
-    PIPE_EVENT: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
+    hist_partial,
+    epoch,
+    SENTINEL_OFFSET: tl.constexpr,
 ):
     BM: tl.constexpr = 64
     BN: tl.constexpr = TILE_BN
@@ -720,6 +758,8 @@ def _fused_gmm1_cube(
     offs_kb = tl.arange(0, KG)
     offs_n_base = tl.arange(0, BN)
     task_id = tl.full((), 0, tl.int32)
+    sentinel = tl.load(hist_partial + SENTINEL_OFFSET + pid)
+    wait_shift = (sentinel != epoch.to(tl.int64)).to(tl.int32)
     two_i = 2 * I_R
     for g in range(L):
         start = tl.load(expert_offsets + g).to(tl.int32)
@@ -734,7 +774,7 @@ def _fused_gmm1_cube(
             n_mask = offs_n < I_R
             for mt in range(0, m_tiles):
                 if (task_id % GRID) == pid:
-                    offs_m = start + mt * BM + tl.arange(0, BM)
+                    offs_m = start + mt * BM + tl.arange(0, BM) + wait_shift
                     m_mask = offs_m < end
                     acc_gate = tl.zeros((BM, BN), dtype=tl.float32)
                     acc_up = tl.zeros((BM, BN), dtype=tl.float32)
@@ -792,10 +832,6 @@ def _fused_gmm1_cube(
                         up_bf,
                         mask=col_mask,
                     )
-                    ext.sync_block_set(
-                        "cube", "vector", PIPE_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                    )
                 task_id += 1
 
 
@@ -815,7 +851,6 @@ def _fused_gmm1_epilogue_pipe(
     GRID: tl.constexpr,
     L: tl.constexpr,
     TOPK_WEIGHTS_TYPE: tl.constexpr,
-    PIPE_EVENT: tl.constexpr,
     SIGNAL_STRIDE: tl.constexpr,
     RANK: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
@@ -840,10 +875,6 @@ def _fused_gmm1_epilogue_pipe(
         for nt in range(0, n_tiles):
             for mt in range(0, m_tiles):
                 if (task_id % GRID) == pid:
-                    ext.sync_block_wait(
-                        "cube", "vector", PIPE_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                    )
                     for sr in tl.static_range(0, BM1, BMV):
                         rows = start + mt * BM1 + sr + sub_rows
                         rmask = rows < end
@@ -983,7 +1014,6 @@ def _fused_gmm2_cube(
     gmm2_out,
     expert_offsets,
     mblock_offsets,
-    pipe_flags,
     H,
     I_R,
     pid,
@@ -991,9 +1021,10 @@ def _fused_gmm2_cube(
     TILE_BN: tl.constexpr,
     TILE_BK: tl.constexpr,
     L: tl.constexpr,
-    SIGNAL_STRIDE: tl.constexpr,
-    G2_EVENT: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
+    hist_partial,
+    epoch,
+    SENTINEL_OFFSET: tl.constexpr,
 ):
     BM: tl.constexpr = 64
     BN: tl.constexpr = TILE_BN
@@ -1002,11 +1033,12 @@ def _fused_gmm2_cube(
     i_blocks = I_R // 32
     k_iters = I_R // BK
     n_tiles = tl.cdiv(H, BN)
-    n_tiles_act = tl.cdiv(I_R, BN)
     offs_k = tl.arange(0, BK)
     offs_kb = tl.arange(0, KG)
     offs_n_base = tl.arange(0, BN)
     task_id = tl.full((), 0, tl.int32)
+    sentinel = tl.load(hist_partial + SENTINEL_OFFSET + pid)
+    wait_shift = (sentinel != epoch.to(tl.int64)).to(tl.int32)
     for g in range(L):
         start = tl.load(expert_offsets + g).to(tl.int32)
         end = tl.load(expert_offsets + g + 1).to(tl.int32)
@@ -1021,13 +1053,7 @@ def _fused_gmm2_cube(
             n_mask = offs_n < H
             for mt in range(0, m_tiles):
                 if (task_id % GRID) == pid:
-                    mb = mb_base + mt
-                    sh.signal_wait_until(
-                        pipe_flags + mb * SIGNAL_STRIDE,
-                        sh.ACLSHMEM_CMP_EQ,
-                        n_tiles_act,
-                    )
-                    offs_m = start + mt * BM + tl.arange(0, BM)
+                    offs_m = start + mt * BM + tl.arange(0, BM) + wait_shift
                     m_mask = offs_m < end
                     acc = tl.zeros((BM, BN), dtype=tl.float32)
                     for kk in range(0, k_iters):
@@ -1063,15 +1089,13 @@ def _fused_gmm2_cube(
                         acc.to(gmm2_out.dtype.element_ty),
                         mask=m_mask[:, None] & n_mask[None, :],
                     )
-                    ext.sync_block_set(
-                        "cube", "vector", G2_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                    )
                 task_id += 1
 
 
 @triton.jit
 def _fused_gmm2_serialize(
+    gmm2_out,
+    hist_partial,
     expert_offsets,
     mblock_offsets,
     pipe_flags,
@@ -1080,10 +1104,12 @@ def _fused_gmm2_serialize(
     GRID: tl.constexpr,
     L: tl.constexpr,
     TILE_BN: tl.constexpr,
-    G2_EVENT: tl.constexpr,
     SIGNAL_STRIDE: tl.constexpr,
     G2_BASE: tl.constexpr,
     RANK: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    epoch,
+    TOUCH_OFFSET: tl.constexpr,
 ):
     BM: tl.constexpr = 64
     n_tiles = tl.cdiv(H, TILE_BN)
@@ -1097,9 +1123,14 @@ def _fused_gmm2_serialize(
         for nt in range(0, n_tiles):
             for mt in range(0, m_tiles):
                 if (task_id % GRID) == pid:
-                    ext.sync_block_wait(
-                        "cube", "vector", G2_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
+                    # A scalar touch of the paired Cube GMM2 output creates
+                    # the GM dependency that makes automatic CV sync order
+                    # Cube -> Vector before the G2 counter is published.
+                    row = start + mt * BM
+                    touch = tl.load(gmm2_out + row.to(tl.int64) * ROW_STRIDE)
+                    tl.store(
+                        hist_partial + TOUCH_OFFSET + pid,
+                        touch.to(tl.float32).to(tl.int64),
                     )
                     sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
                     mb = mb_base + mt
@@ -1127,7 +1158,6 @@ def _fused_shared_gmm1_cube(
     GRID: tl.constexpr,
     TILE_BN: tl.constexpr,
     TILE_BK: tl.constexpr,
-    SHARED_GMM1_EVENT: tl.constexpr,
 ):
     BM: tl.constexpr = 32
     BN: tl.constexpr = TILE_BN
@@ -1208,10 +1238,6 @@ def _fused_shared_gmm1_cube(
                         acc_up.to(tl.bfloat16),
                         mask=col_mask,
                     )
-                    ext.sync_block_set(
-                        "cube", "vector", SHARED_GMM1_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                    )
                 task_id += 1
 
 
@@ -1230,11 +1256,10 @@ def _fused_shared_epilogue(
     SHARED_BASE: tl.constexpr,
     SIGNAL_STRIDE_C: tl.constexpr,
     RANK: tl.constexpr,
-    SHARED_GMM1_EVENT: tl.constexpr,
 ):
-    # Match _fused_shared_gmm1_cube's tile ownership exactly: each AIV0
-    # consumes only the shared GMM1 tiles produced by its paired AIC through
-    # the block-local event, so no global barrier is needed between them.
+    # Match _fused_shared_gmm1_cube's tile ownership exactly so each AIV0
+    # consumes the shared GMM1 tiles produced by its paired AIC; automatic
+    # cross-core synchronization orders the GM dependency.
     BM: tl.constexpr = 32
     BN: tl.constexpr = 128
     BNV: tl.constexpr = 64
@@ -1253,10 +1278,6 @@ def _fused_shared_epilogue(
         for nt in range(0, n_tiles):
             for mt in range(0, m_tiles):
                 if (task_id % GRID) == pid:
-                    ext.sync_block_wait(
-                        "cube", "vector", SHARED_GMM1_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                    )
                     rows = mt * BM + r_offs
                     rmask = rows < B
                     rows64 = s64 * B + rows.to(tl.int64)
@@ -1321,12 +1342,12 @@ def _fused_shared_gmm2_cube(
     I_S,
     S,
     pid,
-    pipe_flags,
     GRID: tl.constexpr,
     TILE_BN: tl.constexpr,
     TILE_BK: tl.constexpr,
-    SHARED_BASE: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
+    hist_partial,
+    epoch,
+    SENTINEL_OFFSET: tl.constexpr,
 ):
     BM: tl.constexpr = 32
     BN: tl.constexpr = TILE_BN
@@ -1343,21 +1364,18 @@ def _fused_shared_gmm2_cube(
     offs_kb = tl.arange(0, KG)
     offs_n_base = tl.arange(0, BN)
     row_offs = tl.arange(0, BM)
+    sentinel = tl.load(hist_partial + SENTINEL_OFFSET + pid)
+    wait_shift = (sentinel != epoch.to(tl.int64)).to(tl.int32)
     for task in range(pid, total_tasks, GRID):
         s = task // tiles_per_s
         rem = task % tiles_per_s
         mt = rem // n_tiles
         nt = rem % n_tiles
         s64 = s.to(tl.int64)
-        offs_m = mt * BM + row_offs
+        offs_m = mt * BM + row_offs + wait_shift
         m_mask = offs_m < B
         offs_n = nt * BN + offs_n_base
         n_mask = offs_n < H
-        sh.signal_wait_until(
-            pipe_flags + (SHARED_BASE + s * m_tiles + mt) * SIGNAL_STRIDE_C,
-            sh.ACLSHMEM_CMP_EQ,
-            tl.cdiv(I_S, TILE_BN),
-        )
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         w_s = weight + s64 * pad_k * H
         ws_s = weight_scale + s64 * H * pad_blocks
@@ -1399,6 +1417,83 @@ def _fused_shared_gmm2_cube(
 
 
 @triton.jit
+def _fused_wait_routed_activation(
+    pipe_flags,
+    hist_partial,
+    expert_offsets,
+    mblock_offsets,
+    I_R,
+    epoch,
+    pid,
+    L: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
+    SENTINEL_OFFSET: tl.constexpr,
+):
+    BM: tl.constexpr = 64
+    n_tiles_act = tl.cdiv(I_R, TILE_BN)
+    for g in range(L):
+        start = tl.load(expert_offsets + g).to(tl.int32)
+        end = tl.load(expert_offsets + g + 1).to(tl.int32)
+        m_tiles = tl.cdiv(end - start, BM)
+        mb_base = tl.load(mblock_offsets + g).to(tl.int32)
+        for mt in range(0, m_tiles):
+            mb = mb_base + mt
+            _fused_wait_eq(pipe_flags + mb * SIGNAL_STRIDE, n_tiles_act)
+    tl.store(hist_partial + SENTINEL_OFFSET + pid, epoch.to(tl.int64))
+
+
+@triton.jit
+def _fused_wait_shared_activation(
+    pipe_flags,
+    hist_partial,
+    I_S,
+    B,
+    S,
+    epoch,
+    pid,
+    SHARED_BASE: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
+    SENTINEL_OFFSET: tl.constexpr,
+):
+    BM: tl.constexpr = 32
+    n_tiles = tl.cdiv(I_S, TILE_BN)
+    m_tiles = tl.cdiv(B, BM)
+    for s in range(S):
+        for mt in range(0, m_tiles):
+            slot = SHARED_BASE + s * m_tiles + mt
+            _fused_wait_eq(pipe_flags + slot * SIGNAL_STRIDE, n_tiles)
+    tl.store(hist_partial + SENTINEL_OFFSET + pid, epoch.to(tl.int64))
+
+
+@triton.jit
+def _fused_publish_shared_done(
+    shared_out,
+    hist_partial,
+    pipe_flags,
+    epoch,
+    pid,
+    RANK: tl.constexpr,
+    SHARED_DONE_SLOT: tl.constexpr,
+    SIGNAL_STRIDE: tl.constexpr,
+    TOUCH_OFFSET: tl.constexpr,
+):
+    touch = tl.load(shared_out)
+    tl.store(
+        hist_partial + TOUCH_OFFSET + pid,
+        touch.to(tl.float32).to(tl.int64),
+    )
+    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    sh.signal_op(
+        pipe_flags + SHARED_DONE_SLOT * SIGNAL_STRIDE,
+        1,
+        sh.ACLSHMEM_SIGNAL_ADD,
+        RANK,
+    )
+
+
+@triton.jit
 def _fused_combine_send(
     gmm2_out,
     returned,
@@ -1421,6 +1516,7 @@ def _fused_combine_send(
     FLAG_BASE: tl.constexpr,
     SIGNAL_STRIDE_C: tl.constexpr,
     TABLE_SRC_READY_BASE: tl.constexpr,
+    SELF_COMBINE_SLOT: tl.constexpr,
     MAX_ELEMS: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
 ):
@@ -1430,12 +1526,8 @@ def _fused_combine_send(
     BH: tl.constexpr = 256
     n_tiles_h = tl.cdiv(H, TILE_BN)
     for src in range(pid, P, GRID):
-        tok_src = dl.wait(
-            pipe_flags + (TABLE_SRC_READY_BASE + src) * SIGNAL_STRIDE_C,
-            1, "sys", "acquire", waitValue=epoch,
-        )
-        src_chain = dl.consume_token(tl.full((), 0, tl.int32), tok_src)
-        abo = dl.consume_token(all_bucket_offsets, src_chain)
+        _fused_wait_eq(pipe_flags + (TABLE_SRC_READY_BASE + src) * SIGNAL_STRIDE_C, epoch)
+        abo = all_bucket_offsets
         if src != RANK:
             for le in range(L):
                 count = tl.load(recv_counts + src * L + le).to(tl.int64)
@@ -1450,12 +1542,8 @@ def _fused_combine_send(
                     last_mt = ((src_row + count - 1 - exp_start) // BM).to(tl.int32)
                     for mt in range(first_mt, last_mt + 1):
                         mb = mb_base + mt
-                        tok = dl.wait(
-                            pipe_flags + (G2_BASE + mb) * SIGNAL_STRIDE_C,
-                            1, "sys", "acquire", waitValue=n_tiles_h,
-                        )
-                        chain = dl.consume_token(tl.full((), 0, tl.int32), tok)
-                        g2_src = dl.consume_token(gmm2_out, chain)
+                        _fused_wait_eq(pipe_flags + (G2_BASE + mb) * SIGNAL_STRIDE_C, n_tiles_h)
+                        g2_src = gmm2_out
                         seg_lo = tl.maximum(src_row, exp_start + mt * BM)
                         seg_hi = tl.minimum(src_row + count, exp_start + (mt + 1) * BM)
                         if seg_hi > seg_lo:
@@ -1484,11 +1572,11 @@ def _fused_combine_send(
                                             src,
                                         )
             sh.quiet_lowlevel(src, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
-            dl.notify(
+            sh.signal_op(
                 flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
+                epoch,
+                sh.ACLSHMEM_SIGNAL_SET,
                 src,
-                signal=epoch,
-                sig_op="set",
             )
         else:
             for le in range(L):
@@ -1504,12 +1592,8 @@ def _fused_combine_send(
                     last_mt = ((src_row + count - 1 - exp_start) // BM).to(tl.int32)
                     for mt in range(first_mt, last_mt + 1):
                         mb = mb_base + mt
-                        tok = dl.wait(
-                            pipe_flags + (G2_BASE + mb) * SIGNAL_STRIDE_C,
-                            1, "sys", "acquire", waitValue=n_tiles_h,
-                        )
-                        chain = dl.consume_token(tl.full((), 0, tl.int32), tok)
-                        g2_src = dl.consume_token(gmm2_out, chain)
+                        _fused_wait_eq(pipe_flags + (G2_BASE + mb) * SIGNAL_STRIDE_C, n_tiles_h)
+                        g2_src = gmm2_out
                         seg_lo = tl.maximum(src_row, exp_start + mt * BM)
                         seg_hi = tl.minimum(src_row + count, exp_start + (mt + 1) * BM)
                         if seg_hi > seg_lo:
@@ -1534,6 +1618,12 @@ def _fused_combine_send(
                                         mask=mask,
                                     )
             sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+            sh.signal_op(
+                pipe_flags + SELF_COMBINE_SLOT * SIGNAL_STRIDE_C,
+                epoch.to(tl.int32),
+                sh.ACLSHMEM_SIGNAL_SET,
+                RANK,
+            )
 
 
 @triton.jit
@@ -1546,6 +1636,7 @@ def _fused_finalize(
     counts,
     stats,
     flags,
+    pipe_flags,
     B,
     H,
     epoch,
@@ -1563,19 +1654,18 @@ def _fused_finalize(
     ADD_STATS,
     FLAG_BASE: tl.constexpr,
     SIGNAL_STRIDE_C: tl.constexpr,
+    SELF_COMBINE_SLOT: tl.constexpr,
+    SHARED_DONE_SLOT: tl.constexpr,
 ):
-    chain = tl.full((), 0, tl.int32)
     for peer in range(P):
         if peer != RANK:
-            token = dl.wait(
-                flags + (FLAG_BASE + peer) * SIGNAL_STRIDE_C,
-                1,
-                "sys",
-                "acquire",
-                waitValue=epoch,
-            )
-            chain = dl.consume_token(chain, token)
-    ret = dl.consume_token(returned, chain)
+            _fused_wait_eq(flags + (FLAG_BASE + peer) * SIGNAL_STRIDE_C, epoch)
+    _fused_wait_eq(pipe_flags + SELF_COMBINE_SLOT * SIGNAL_STRIDE_C, epoch)
+    if (S > 0) & (B > 0):
+        # GRID here is GRID_V; publish_shared_done runs on AIV0 (sub 0) only.
+        _fused_wait_eq(pipe_flags + SHARED_DONE_SLOT * SIGNAL_STRIDE_C, GRID // 2)
+    ret = returned
+    sh_out = shared_out
 
     if (pid == 0) & (ADD_STATS != 0):
         for i in range(L):
@@ -1610,7 +1700,7 @@ def _fused_finalize(
         for s in range(0, S):
             s64 = s.to(tl.int64)
             acc += tl.load(
-                shared_out + (s64 * B + b64) * H + cols,
+                sh_out + (s64 * B + b64) * H + cols,
                 mask=h_mask,
                 other=0.0,
             ).to(tl.float32)
@@ -1714,11 +1804,10 @@ def _fused_megamoe_kernel(
     PACK_H_TILES: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    sub = ext.sub_vec_id()
+    vpid = pid * 2 + sub
     STRIDE: tl.constexpr = 16
     GRID_V: tl.constexpr = GRID * 2
-    PIPE_EVENT: tl.constexpr = 14
-    G2_EVENT: tl.constexpr = 13
-    SHARED_GMM1_EVENT: tl.constexpr = 12
     E_TOTAL: tl.constexpr = P * L
     G2_BASE: tl.constexpr = MAX_MBLOCKS
     SHARED_BASE: tl.constexpr = 2 * MAX_MBLOCKS
@@ -1729,17 +1818,95 @@ def _fused_megamoe_kernel(
     SCATTER_READY_BASE: tl.constexpr = PACK_READY_BASE + PACK_READY_SLOTS
     TABLE_SRC_READY_BASE: tl.constexpr = SCATTER_READY_BASE + E_TOTAL
     TABLE_DST_READY_BASE: tl.constexpr = TABLE_SRC_READY_BASE + P
-    PIPE_SLOT_COUNT: tl.constexpr = TABLE_DST_READY_BASE + P
+    SELF_COMBINE_SLOT: tl.constexpr = TABLE_DST_READY_BASE + P
+    SHARED_DONE_SLOT: tl.constexpr = SELF_COMBINE_SLOT + 1
+    PIPE_SLOT_COUNT: tl.constexpr = SHARED_DONE_SLOT + 1
+    # Sentinel/touch scratch in the unused partial-histogram workspace.
+    SCRATCH_DISPATCH: tl.constexpr = 0
+    SCRATCH_ROUTED_ACT: tl.constexpr = GRID
+    SCRATCH_G2_TOUCH: tl.constexpr = 2 * GRID
+    SCRATCH_SHARED_ACT: tl.constexpr = 3 * GRID
+    SCRATCH_SHARED_DONE: tl.constexpr = 4 * GRID
 
-    # Phase 0: optional BF16 -> MXFP8 input quantization.
+    # Route prepare: reset local flags and exchange route counts.  The leader
+    # owns the reset; all other vector workers wait on META_SLOT, cube workers
+    # wait on sentinels published after this point.
+    if (sub == 0) & (pid == 0):
+        _fused_zero_pipe_flags(pipe_flags, PIPE_SLOT_COUNT, 0, 1)
+        _fused_metadata(
+            topk_idx, count_matrix, flags,
+            recv_counts, expert_offsets, source_offsets,
+            bucket_offsets, send_counts, send_dest_offsets,
+            all_bucket_offsets, scatter_map, route_pos,
+            bucket_routes, expert_counts, mblock_offsets, scratch,
+            hist_partial, B, epoch, RANK, P, L, K,
+            FLAG_META, STRIDE, BLOCK_SLOTS, False,
+            False, GRID_V,
+        )
+        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+        sh.signal_op(
+            pipe_flags + META_SLOT * STRIDE,
+            epoch,
+            sh.ACLSHMEM_SIGNAL_SET,
+            RANK,
+        )
+    _fused_wait_eq(pipe_flags + META_SLOT * STRIDE, epoch)
+
+    # Vector route tables, scatter and packed/self-dispatch preparation.
+    _fused_metadata_tables(
+        count_matrix, all_bucket_offsets, send_dest_offsets,
+        flags, pipe_flags, epoch, RANK, P, L, FLAG_META, STRIDE,
+        TABLE_SRC_READY_BASE, TABLE_DST_READY_BASE,
+        vpid, GRID_V,
+    )
+    if PARALLEL_SCATTER:
+        _fused_metadata_scatter(
+            topk_idx, bucket_offsets, scatter_map, route_pos,
+            bucket_routes, pipe_flags, epoch, B * K,
+            vpid, GRID_V, RANK, P * L, 512,
+            SCATTER_READY_BASE, STRIDE,
+        )
+    else:
+        _fused_metadata_scatter_bucket(
+            topk_idx, bucket_offsets, scatter_map, route_pos,
+            bucket_routes, pipe_flags, epoch, B * K,
+            vpid, GRID_V, RANK, P * L,
+            SCATTER_READY_BASE, STRIDE,
+        )
+    _fused_pack_ready_tiles(
+        x_in, x_sf_in, topk_weights, bucket_routes,
+        send_counts, bucket_offsets, source_offsets,
+        recv_x, recv_sf, recv_w,
+        packed_x, packed_sf, packed_w,
+        pipe_flags, epoch, H, K, BF16_INPUT, TOPK_WEIGHTS_TYPE,
+        vpid, GRID_V, RANK, P, L,
+        PACK_READY_BASE, SCATTER_READY_BASE, PACK_H_TILES, STRIDE,
+    )
+
+    # Dispatch send (AIV0); every program then waits the rank's dispatch
+    # readiness and publishes a sentinel for its paired AIC.
+    if sub == 0:
+        _fused_dispatch_send(
+            packed_x, packed_sf, packed_w,
+            recv_x, recv_sf, recv_w,
+            send_counts, bucket_offsets, send_dest_offsets,
+            pipe_flags, flags, epoch, H, pid, GRID, RANK, P, L, TOPK_WEIGHTS_TYPE,
+            FLAG_DISPATCH, STRIDE, LOCAL_DISPATCH_SLOT,
+            PACK_READY_BASE, PACK_H_TILES, TABLE_DST_READY_BASE,
+            256 * 1024 * 1024, 256 * 1024 * 1024, 64 * 1024 * 1024,
+        )
+        _fused_wait_eq(pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE, epoch)
+        for peer in range(P):
+            if peer != RANK:
+                _fused_wait_eq(flags + (FLAG_DISPATCH + peer) * STRIDE, epoch)
+        tl.store(hist_partial + SCRATCH_DISPATCH + pid, epoch.to(tl.int64))
+
+    # BF16 input: quantize the shared-expert input rows for this program's
+    # paired Cube work (duplicated per program, ordered by automatic CV sync).
     if BF16_INPUT:
-        with ext.scope(core_mode="vector"):
-            _fused_input_quant(
-                x_in, x_fp8_ws, x_sf_ws, B, H,
-                pid * 2 + ext.sub_vec_id(), GRID_V, QBM=8,
-            )
-        ext.sync_block_all("all", 0)
-
+        _fused_input_quant(
+            x_in, x_fp8_ws, x_sf_ws, B, H, sub, 2, QBM=8,
+        )
     if BF16_INPUT:
         x_rows = x_fp8_ws
         x_sfs = x_sf_ws
@@ -1747,203 +1914,95 @@ def _fused_megamoe_kernel(
         x_rows = x_in
         x_sfs = x_sf_in
 
-    # Phase A: optional parallel histogram, then shared GMM1 (Cube) overlaps
-    # count exchange + parallel table/scatter construction (Vector).
-    if PARALLEL_HISTOGRAM:
-        with ext.scope(core_mode="vector"):
-            vpid = pid * 2 + ext.sub_vec_id()
-            _fused_metadata_hist_partial(
-                topk_idx, hist_partial, B, K,
-                vpid, GRID_V, P * L, BLOCK_SLOTS,
-            )
-        ext.sync_block_all("all", 2)
-    with ext.scope(core_mode="cube"):
-        _fused_shared_gmm1_cube(
-            x_rows, x_sfs, sw1_data, sw1_scale, shared_gate_up,
-            B, H, I_S, S, pid, GRID, TILE_BN, TILE_BK_G1,
-            SHARED_GMM1_EVENT,
+    # Shared GMM1 (Cube) -> shared activation (AIV0), synchronized by the
+    # compiler through shared_gate_up.
+    _fused_shared_gmm1_cube(
+        x_rows, x_sfs, sw1_data, sw1_scale, shared_gate_up,
+        B, H, I_S, S, pid, GRID, TILE_BN, TILE_BK_G1,
+    )
+    if sub == 0:
+        _fused_shared_epilogue(
+            shared_gate_up, shared_act_fp8, shared_act_sf,
+            limit, B, I_S, S, pid, pipe_flags, GRID,
+            SHARED_BASE, STRIDE, RANK,
         )
-    with ext.scope(core_mode="vector"):
-        vpid = pid * 2 + ext.sub_vec_id()
-        if ext.sub_vec_id() == 0:
-            if pid == 0:
-                _fused_metadata(
-                    topk_idx, count_matrix, flags,
-                    recv_counts, expert_offsets, source_offsets,
-                    bucket_offsets, send_counts, send_dest_offsets,
-                    all_bucket_offsets, scatter_map, route_pos,
-                    bucket_routes, expert_counts, mblock_offsets, scratch,
-                    hist_partial, B, epoch, RANK, P, L, K,
-                    FLAG_META, STRIDE, BLOCK_SLOTS, False,
-                    PARALLEL_HISTOGRAM, GRID_V,
-                )
-                sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                sh.signal_op(
-                    pipe_flags + META_SLOT * STRIDE,
-                    epoch,
-                    sh.ACLSHMEM_SIGNAL_SET,
-                    RANK,
-                )
-        sh.signal_wait_until(
-            pipe_flags + META_SLOT * STRIDE,
-            sh.ACLSHMEM_CMP_EQ,
-            epoch,
-        )
-        _fused_metadata_tables(
-            count_matrix, all_bucket_offsets, send_dest_offsets,
-            flags, pipe_flags, epoch, RANK, P, L, FLAG_META, STRIDE,
-            TABLE_SRC_READY_BASE, TABLE_DST_READY_BASE,
-            vpid, GRID_V,
-        )
-        if PARALLEL_SCATTER:
-            _fused_metadata_scatter(
-                topk_idx, bucket_offsets, scatter_map, route_pos,
-                bucket_routes, pipe_flags, epoch, B * K,
-                vpid, GRID_V, RANK, P * L, 512,
-                SCATTER_READY_BASE, STRIDE,
-            )
+
+    # Routed GMM1 (Cube) -> routed activation (AIV0).
+    _fused_gmm1_cube(
+        recv_x, recv_sf, w1_data, w1_scale, routed_out, expert_offsets,
+        H, I_R, pid, GRID, TILE_BN, TILE_BK_G1, L, ROUTED_STRIDE,
+        hist_partial, epoch, SCRATCH_DISPATCH,
+    )
+    if sub == 0:
+        if TOPK_WEIGHTS_TYPE == 1:
+            _fused_wait_eq(pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE, epoch)
+            for peer in range(P):
+                if peer != RANK:
+                    _fused_wait_eq(flags + (FLAG_DISPATCH + peer) * STRIDE, epoch)
+            rw = recv_w
         else:
-            _fused_metadata_scatter_bucket(
-                topk_idx, bucket_offsets, scatter_map, route_pos,
-                bucket_routes, pipe_flags, epoch, B * K,
-                vpid, GRID_V, RANK, P * L,
-                SCATTER_READY_BASE, STRIDE,
-            )
-        _fused_pack_ready_tiles(
-            x_rows, x_sfs, topk_weights, bucket_routes,
-            send_counts, bucket_offsets, source_offsets,
-            recv_x, recv_sf, recv_w,
-            packed_x, packed_sf, packed_w,
-            pipe_flags, epoch, H, K, TOPK_WEIGHTS_TYPE,
-            vpid, GRID_V, RANK, P, L,
-            PACK_READY_BASE, SCATTER_READY_BASE, PACK_H_TILES, STRIDE,
+            rw = recv_w
+        _fused_gmm1_epilogue_pipe(
+            routed_out, act_fp8, act_sf, rw, expert_offsets,
+            mblock_offsets, pipe_flags,
+            limit, I_R, epoch, pid, GRID, L, TOPK_WEIGHTS_TYPE,
+            STRIDE, RANK, ROUTED_STRIDE,
+        )
+        _fused_wait_routed_activation(
+            pipe_flags, hist_partial, expert_offsets, mblock_offsets,
+            I_R, epoch, pid, L, TILE_BN, STRIDE, SCRATCH_ROUTED_ACT,
         )
 
-    # Phase C: dispatch send (UDMA/MTE).  Shared GMM1 overlaps Phase A and
-    # publishes block-local completion events to its paired AIV0.
-    with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 0:
-            _fused_dispatch_send(
-                packed_x, packed_sf, packed_w,
-                recv_x, recv_sf, recv_w,
-                send_counts, bucket_offsets, send_dest_offsets,
-                pipe_flags, flags, epoch, H, pid, GRID, RANK, P, L, TOPK_WEIGHTS_TYPE,
-                FLAG_DISPATCH, STRIDE, LOCAL_DISPATCH_SLOT,
-                PACK_READY_BASE, PACK_H_TILES, TABLE_DST_READY_BASE,
-                256 * 1024 * 1024, 256 * 1024 * 1024, 64 * 1024 * 1024,
-            )
-
-    # Phase D: routed GMM1 -> paired-AIV activation -> routed GMM2.
-    #   Cube (AIC):   GMM1 tiles, block-local sync to AIV0, then GMM2 tiles
-    #                 waiting on each mblock's activation counter.
-    #   Vector (AIV0): consumes GMM1 tiles as produced, quantizes activation
-    #                 and increments the mblock counter.
-    #   Vector (AIV1): shared SwiGLU + BF16 round + MXFP8 quant in parallel.
-    with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 0:
-            if TOPK_WEIGHTS_TYPE == 1:
-                chain5 = tl.full((), 0, tl.int32)
-                token5_local = dl.wait(
-                    pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE,
-                    1,
-                    "sys",
-                    "acquire",
-                    waitValue=epoch,
-                )
-                chain5 = dl.consume_token(chain5, token5_local)
-                for peer in range(P):
-                    if peer != RANK:
-                        token5 = dl.wait(
-                            flags + (FLAG_DISPATCH + peer) * STRIDE,
-                            1, "sys", "acquire", waitValue=epoch,
-                        )
-                        chain5 = dl.consume_token(chain5, token5)
-                rw5 = dl.consume_token(recv_w, chain5)
-            else:
-                rw5 = recv_w
-            _fused_gmm1_epilogue_pipe(
-                routed_out, act_fp8, act_sf, rw5, expert_offsets,
-                mblock_offsets, pipe_flags,
-                limit, I_R, epoch, pid, GRID, L, TOPK_WEIGHTS_TYPE,
-                PIPE_EVENT, STRIDE, RANK, ROUTED_STRIDE,
-            )
-            if S > 0:
-                _fused_shared_epilogue(
-                    shared_gate_up, shared_act_fp8, shared_act_sf,
-                    limit, B, I_S, S, pid, pipe_flags, GRID,
-                    SHARED_BASE, STRIDE, RANK, SHARED_GMM1_EVENT,
-                )
-            _fused_gmm2_serialize(
-                expert_offsets, mblock_offsets, pipe_flags,
-                H, pid, GRID, L, TILE_BN,
-                G2_EVENT, STRIDE, G2_BASE, RANK,
-            )
-        else:
-            _fused_combine_send(
-                routed_out, returned, recv_counts, source_offsets,
-                expert_offsets, mblock_offsets, all_bucket_offsets,
-                pipe_flags, flags, epoch, H, pid, GRID,
-                RANK, P, L, TILE_BN, G2_BASE, FLAG_COMBINE,
-                STRIDE, TABLE_SRC_READY_BASE,
-                128 * 1024 * 1024, ROUTED_STRIDE,
-            )
-    with ext.scope(core_mode="cube"):
-        chain4 = tl.full((), 0, tl.int32)
-        token4_local = dl.wait(
-            pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE,
-            1,
-            "sys",
-            "acquire",
-            waitValue=epoch,
+    # Routed GMM2 (Cube) -> G2 counter publication (AIV0) / combine (AIV1).
+    _fused_gmm2_cube(
+        act_fp8, act_sf, w2_data, w2_scale, routed_out,
+        expert_offsets, mblock_offsets,
+        H, I_R, pid, GRID, TILE_BN, TILE_BK_G2, L, ROUTED_STRIDE,
+        hist_partial, epoch, SCRATCH_ROUTED_ACT,
+    )
+    if sub == 0:
+        _fused_gmm2_serialize(
+            routed_out, hist_partial, expert_offsets, mblock_offsets,
+            pipe_flags, H, pid, GRID, L, TILE_BN, STRIDE, G2_BASE,
+            RANK, ROUTED_STRIDE, epoch, SCRATCH_G2_TOUCH,
         )
-        chain4 = dl.consume_token(chain4, token4_local)
-        for peer in range(P):
-            if peer != RANK:
-                token4 = dl.wait(
-                    flags + (FLAG_DISPATCH + peer) * STRIDE,
-                    1, "sys", "acquire", waitValue=epoch,
-                )
-                chain4 = dl.consume_token(chain4, token4)
-        recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
-        xp_u8 = dl.consume_token(recv_x_u8, chain4)
-        xp = xp_u8.to(tl.pointer_type(tl.float8e4nv))
-        sxp = dl.consume_token(recv_sf, chain4)
-        _fused_gmm1_cube(
-            xp, sxp, w1_data, w1_scale, routed_out, expert_offsets,
-            H, I_R, pid, GRID, TILE_BN, TILE_BK_G1, L, PIPE_EVENT,
-            ROUTED_STRIDE,
-        )
-        _fused_gmm2_cube(
-            act_fp8, act_sf, w2_data, w2_scale, routed_out,
-            expert_offsets, mblock_offsets, pipe_flags,
-            H, I_R, pid, GRID, TILE_BN, TILE_BK_G2, L, STRIDE,
-            G2_EVENT, ROUTED_STRIDE,
-        )
-        _fused_shared_gmm2_cube(
-            shared_act_fp8, shared_act_sf, sw2_data, sw2_scale,
-            shared_out, B, H, I_S, S, pid, pipe_flags,
-            GRID, TILE_BN, TILE_BK_S2, SHARED_BASE, STRIDE,
-        )
-    ext.sync_block_all("all", 5)
-
-    # Phase H: acquire returned rows + shared experts + stats -> BF16 y.
-    # All prior consumers are finished at the barrier, so reset the invocation
-    # counters now; kernel completion (same-stream ordering) makes the zeros
-    # visible to the next launch without a start-of-kernel barrier.
-    with ext.scope(core_mode="vector"):
-        _fused_zero_pipe_flags(
-            pipe_flags, PIPE_SLOT_COUNT,
-            pid * 2 + ext.sub_vec_id(), GRID_V,
-        )
-        _fused_finalize(
-            returned, scatter_map, topk_weights, shared_out,
-            out_y, expert_counts, stats, flags,
-            B, H, epoch, limit, routed_scale,
-            pid * 2 + ext.sub_vec_id(), GRID_V,
-            RANK, P, L, K, S,
-            TOPK_WEIGHTS_TYPE, SCALE_ROUTED, ADD_STATS, FLAG_COMBINE, STRIDE,
+    else:
+        _fused_combine_send(
+            routed_out, returned, recv_counts, source_offsets,
+            expert_offsets, mblock_offsets, all_bucket_offsets,
+            pipe_flags, flags, epoch, H, pid, GRID,
+            RANK, P, L, TILE_BN, G2_BASE, FLAG_COMBINE,
+            STRIDE, TABLE_SRC_READY_BASE, SELF_COMBINE_SLOT,
+            128 * 1024 * 1024, ROUTED_STRIDE,
         )
 
+    # Shared GMM2 waits all shared activations via an AIV0 sentinel.
+    if sub == 0:
+        _fused_wait_shared_activation(
+            pipe_flags, hist_partial, I_S, B, S, epoch, pid,
+            SHARED_BASE, TILE_BN, STRIDE, SCRATCH_SHARED_ACT,
+        )
+    _fused_shared_gmm2_cube(
+        shared_act_fp8, shared_act_sf, sw2_data, sw2_scale,
+        shared_out, B, H, I_S, S, pid, GRID, TILE_BN, TILE_BK_S2,
+        hist_partial, epoch, SCRATCH_SHARED_ACT,
+    )
+    if sub == 0:
+        _fused_publish_shared_done(
+            shared_out, hist_partial, pipe_flags, epoch, pid, RANK,
+            SHARED_DONE_SLOT, STRIDE, SCRATCH_SHARED_DONE,
+        )
+
+    # Reduce/finalize waits on flags and shared completion; no global barrier.
+    _fused_finalize(
+        returned, scatter_map, topk_weights, shared_out,
+        out_y, expert_counts, stats, flags, pipe_flags,
+        B, H, epoch, limit, routed_scale,
+        vpid, GRID_V,
+        RANK, P, L, K, S,
+        TOPK_WEIGHTS_TYPE, SCALE_ROUTED, ADD_STATS, FLAG_COMBINE, STRIDE,
+        SELF_COMBINE_SLOT, SHARED_DONE_SLOT,
+    )
 
 class FusedMegaMoEPlan:
     """Single-launch distributed W8A8/W4A8-expanded MegaMoE plan.
@@ -2133,10 +2192,12 @@ class FusedMegaMoEPlan:
             self._grid = 32
         self._grid_v = self._grid * 2
         self.use_parallel_histogram = bool(int(cfg.B_cap) * int(cfg.K) >= 1024)
+        hist_elems = max(
+            self._grid_v * int(cfg.P) * int(cfg.L),
+            5 * self._grid,
+        )
         self.hist_partial = torch.empty(
-            (self._grid_v, int(cfg.P) * int(cfg.L)),
-            dtype=torch.int64,
-            device=device,
+            (hist_elems,), dtype=torch.int64, device=device
         )
 
         e = int(cfg.P) * int(cfg.L)
@@ -2372,9 +2433,7 @@ class FusedMegaMoEPlan:
             ROUTED_STRIDE=int(self._routed_out_cols),
             PARALLEL_HISTOGRAM=self.use_parallel_histogram,
             PACK_H_TILES=int((hidden + 1023) // 1024),
-            enable_mixed_cv=True,
             compile_mode="simd",
-            disable_auto_inject_block_sync=True,
         )
         return out
 

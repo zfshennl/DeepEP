@@ -23,8 +23,8 @@ LOCAL_HBM_BUDGET_BYTES = 40 * 1024 * 1024 * 1024
 # buffer built with an S=0 geometry can be reused by plans with shared experts.
 MAX_SHARED_EXPERTS = 8
 # Extra local pipe-flag slots beyond the per-mblock counters:
-# metadata-ready and local dispatch-ready.
-PIPE_EXTRA_SLOTS = 2
+# metadata-ready, local dispatch-ready, self-combine-done, shared-gmm2-done.
+PIPE_EXTRA_SLOTS = 4
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -260,7 +260,9 @@ class TritonPlanConfig:
             "meta_scratch_bytes": e * 8,
             # Conservative bound for per-vector-worker partial histograms
             # (64 workers = 32 AIC blocks x 2 vector subcores on Ascend 950).
-            "meta_hist_partial_bytes": 64 * e * 8,
+            # Unused partial-histogram storage is also the auto-CV sentinel
+            # scratch for the 32/64 vector workers.
+            "meta_hist_partial_bytes": max(64 * e, 5 * 64) * 8,
         }
 
         weight_bytes = 0
