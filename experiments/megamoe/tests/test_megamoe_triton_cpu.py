@@ -661,3 +661,50 @@ def test_metadata_planner_outputs_match_layout_golden():
     assert zero["scatter_map"].size == 0
     np.testing.assert_array_equal(zero["expert_offsets"], 0)
     np.testing.assert_array_equal(zero["all_bucket_offsets"], 0)
+
+
+def test_timing_slot_schema_and_decoder():
+    from deep_ep_experimental.megamoe_triton.timing import (
+        TRITON_TIMING_ROW_STRIDE,
+        TRITON_TIMING_SLOT_NAMES,
+        TRITON_TIMING_SLOTS,
+        decode_timing,
+        summarize_timing,
+    )
+
+    assert TRITON_TIMING_SLOTS == len(TRITON_TIMING_SLOT_NAMES) == 40
+    assert TRITON_TIMING_ROW_STRIDE >= TRITON_TIMING_SLOTS
+    assert TRITON_TIMING_ROW_STRIDE % 16 == 0
+    slot = {name: index for index, name in enumerate(TRITON_TIMING_SLOT_NAMES)}
+    raw = np.zeros((3 * 2, TRITON_TIMING_ROW_STRIDE), dtype=np.int64)
+    # Engine 0 (AIC, block 0): entry=1000, wait_dispatch 1100..1120,
+    # routed_gmm1 1050..1200, exit=2000.
+    raw[0, slot["entry"]] = 1000
+    raw[0, slot["routed_gmm1_start"]] = 1050
+    raw[0, slot["wait_dispatch_start"]] = 1100
+    raw[0, slot["wait_dispatch_done"]] = 1120
+    raw[0, slot["routed_gmm1_done"]] = 1200
+    raw[0, slot["exit"]] = 2000
+    # Engine 1 (AIV0, block 0): dispatch 1010..1090, exit=1800.
+    raw[1, slot["entry"]] = 1000
+    raw[1, slot["dispatch_start"]] = 1010
+    raw[1, slot["dispatch_done"]] = 1050
+    raw[1, slot["exit"]] = 1800
+    decoded = decode_timing(raw, rank=3, grid=2)
+    assert decoded["rank"] == 3 and decoded["grid"] == 2
+    assert decoded["engine_count"] == 6
+    assert decoded["origin_tick"] == 1000 and decoded["last_tick"] == 2000
+    assert abs(decoded["envelope_us"] - 1.0) < 1e-12
+    aic = decoded["engines"][0]
+    assert aic["core_type"] == "AIC" and aic["block"] == 0
+    assert aic["intervals"]["wait_dispatch"]["duration_ticks"] == 20
+    assert aic["intervals"]["routed_gmm1"]["duration_ticks"] == 150
+    assert aic["span_ticks"] == 1000
+    summary = summarize_timing(decoded)
+    assert summary["rank"] == 3
+    assert summary["engine_spans_us"]["AIC"]["count"] == 1
+    assert summary["intervals_us"]["AIC"]["wait_dispatch"]["max_us"] == 0.02
+    bad = raw.copy()
+    bad[1, slot["dispatch_done"]] = 1001
+    with pytest.raises(ValueError, match="precedes start"):
+        decode_timing(bad, rank=0, grid=2)

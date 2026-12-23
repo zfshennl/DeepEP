@@ -60,6 +60,7 @@ from ..buffer import (
     STAGE_METADATA,
 )
 from ..config import PIPE_RELAY_SLOTS
+from ..timing import TRITON_TIMING_ROW_STRIDE
 from .metadata import MetadataModule
 
 
@@ -89,6 +90,62 @@ def _fixpipe_f322f32(
         ext.FixpipePreReluMode.NO_RELU,
         _semantic,
     )
+
+
+@triton.jit
+def _sys_cnt_tick(dummy):
+    """Read the NPU system clock for device-side phase attribution."""
+    return tl.inline_asm_elementwise(
+        asm="MOV $0, SYS_CNT;",
+        constraints="=l,l",
+        args=[dummy],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _fused_phase_stamp(ts_row_ptr, slot: tl.constexpr):
+    """Store one system-clock reading into ``ts_row_ptr[slot]`` (Vector)."""
+    dummy = tl.arange(0, 1)
+    tick = _sys_cnt_tick(dummy)
+    tl.store(ts_row_ptr + slot + dummy, tick)
+
+
+@triton.jit
+def _fused_cube_phase_stamp(ts_row_ptr, slot: tl.constexpr):
+    """Store one SYS_CNT reading from AIC with a direct scalar GM store.
+
+    A scalar ``tl.store`` from a Cube scope is dropped during mixed-kernel
+    lowering; inline ``ST_IO.b64`` keeps the timestamp write in the AIC
+    program.  ``=&l`` prevents the SYS_CNT result from aliasing the address
+    input register.
+    """
+    dummy = tl.arange(0, 1)
+    address = (ts_row_ptr + slot + dummy).to(tl.int64)
+    tl.inline_asm_elementwise(
+        asm="MOV $0, SYS_CNT;\nST_IO.b64 $0, [$1], #0, #0;",
+        constraints="=&l,l",
+        args=[address],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _fused_cube_stamp(ts_ptr, pid, slot: tl.constexpr, TS_SLOTS: tl.constexpr):
+    """Store one system-clock reading into the AIC row of logical core ``pid``."""
+    row = pid * 3
+    _fused_cube_phase_stamp(ts_ptr + row * TS_SLOTS, slot)
+
+
+@triton.jit
+def _fused_vec_stamp(ts_ptr, pid, slot: tl.constexpr, TS_SLOTS: tl.constexpr):
+    """Store one reading into this AIV sub-block's row of logical core ``pid``."""
+    row = pid * 3 + 1 + ext.sub_vec_id()
+    _fused_phase_stamp(ts_ptr + row * TS_SLOTS, slot)
 
 
 @triton.jit
@@ -1171,7 +1228,11 @@ def _fused_finalize(
     SELF_COMBINE_SLOT: tl.constexpr,
     SHARED_OUT_BASE: tl.constexpr,
     TILE_BN: tl.constexpr,
+    ts_row,
+    TIMING: tl.constexpr,
 ):
+    if TIMING:
+        _fused_phase_stamp(ts_row, 27)
     chain = tl.full((), 0, tl.int32)
     token_self = dl.wait(
         pipe_flags + SELF_COMBINE_SLOT * SIGNAL_STRIDE_C,
@@ -1192,6 +1253,8 @@ def _fused_finalize(
             )
             chain = dl.consume_token(chain, token)
     ret = dl.consume_token(returned, chain)
+    if TIMING:
+        _fused_phase_stamp(ts_row, 28)
 
     if (pid == 0) & (ADD_STATS != 0):
         for i in range(L):
@@ -1546,11 +1609,15 @@ def _fused_gmm1_swiglu_quant_cube(
     UB_FREE_EVENT: tl.constexpr,
     ub_gate,
     ub_up,
+    ts_row,
+    TIMING: tl.constexpr,
 ):
     BM1: tl.constexpr = 64
     BN1: tl.constexpr = TILE_BN
     BK1: tl.constexpr = TILE_BK
     KG1: tl.constexpr = TILE_BK // 32
+    if TIMING:
+        _fused_cube_phase_stamp(ts_row, 21)
     chain4 = tl.full((), 0, tl.int32)
     token4_local = dl.wait(
         pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE,
@@ -1572,6 +1639,8 @@ def _fused_gmm1_swiglu_quant_cube(
     xp_u8 = dl.consume_token(recv_x_u8, chain4)
     xp = xp_u8.to(tl.pointer_type(tl.float8e4nv))
     sxp = dl.consume_token(recv_sf, chain4)
+    if TIMING:
+        _fused_cube_phase_stamp(ts_row, 22)
 
     k_blocks_g1 = H // 32
     k_iters_g1 = H // BK1
@@ -1906,6 +1975,8 @@ def _fused_megamoe_kernel(
     mblock_offsets,
     scratch,
     hist_partial,
+    # optional SYS_CNT phase timestamp table [3 * GRID, TS_SLOTS]
+    ts_ptr,
     # runtime scalars
     B,
     H,
@@ -1940,8 +2011,11 @@ def _fused_megamoe_kernel(
     PARALLEL_HISTOGRAM: tl.constexpr,
     PACK_H_TILES: tl.constexpr,
     RELAY_SLOTS: tl.constexpr,
+    TS_SLOTS: tl.constexpr,
+    TIMING: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    ts_cube_row = ts_ptr + (pid * 3) * TS_SLOTS
     STRIDE: tl.constexpr = 16
     GRID_V: tl.constexpr = GRID * 2
     G2_EVENT: tl.constexpr = 13
@@ -1981,14 +2055,30 @@ def _fused_megamoe_kernel(
         [0, 0], [SHARED_HALF_M, TILE_BN], [1, 1]
     )
 
+    if TIMING:
+        with ext.scope(core_mode="vector", disable_auto_sync=True):
+            _fused_vec_stamp(ts_ptr, pid, 0, TS_SLOTS)
+        with ext.scope(core_mode="cube", disable_auto_sync=True):
+            _fused_cube_stamp(ts_ptr, pid, 0, TS_SLOTS)
+
     # Phase 0: optional BF16 -> MXFP8 input quantization.
     if BF16_INPUT:
         with ext.scope(core_mode="vector"):
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 1, TS_SLOTS)
             _fused_input_quant(
                 x_in, x_fp8_ws, x_sf_ws, B, H,
                 pid * 2 + ext.sub_vec_id(), GRID_V, QBM=8,
             )
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 2, TS_SLOTS)
+        if TIMING:
+            with ext.scope(core_mode="vector", disable_auto_sync=True):
+                _fused_vec_stamp(ts_ptr, pid, 3, TS_SLOTS)
         ext.sync_block_all("all", 0)
+        if TIMING:
+            with ext.scope(core_mode="vector", disable_auto_sync=True):
+                _fused_vec_stamp(ts_ptr, pid, 4, TS_SLOTS)
 
     if BF16_INPUT:
         x_rows = x_fp8_ws
@@ -2001,21 +2091,37 @@ def _fused_megamoe_kernel(
     # with direct fixpipe L0C -> UB handoff (paired Cube/Vector scopes).
     if PARALLEL_HISTOGRAM:
         with ext.scope(core_mode="vector"):
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 5, TS_SLOTS)
             vpid = pid * 2 + ext.sub_vec_id()
             _fused_metadata_hist_partial(
                 topk_idx, hist_partial, B, K,
                 vpid, GRID_V, P * L, BLOCK_SLOTS,
             )
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 6, TS_SLOTS)
+        if TIMING:
+            with ext.scope(core_mode="vector", disable_auto_sync=True):
+                _fused_vec_stamp(ts_ptr, pid, 7, TS_SLOTS)
         ext.sync_block_all("all", 2)
+        if TIMING:
+            with ext.scope(core_mode="vector", disable_auto_sync=True):
+                _fused_vec_stamp(ts_ptr, pid, 8, TS_SLOTS)
     if S > 0:
         with ext.scope(core_mode="cube", disable_auto_sync=True):
+            if TIMING:
+                _fused_cube_stamp(ts_ptr, pid, 15, TS_SLOTS)
             _fused_shared_gmm1_swiglu_quant_cube(
                 x_rows, x_sfs, sw1_data, sw1_scale,
                 B, H, I_S, S, pid, GRID, TILE_BN, TILE_BK_G1,
                 SHARED_UB_READY_EVENT, SHARED_UB_FREE_EVENT,
                 shared_ub_gate, shared_ub_up,
             )
+            if TIMING:
+                _fused_cube_stamp(ts_ptr, pid, 16, TS_SLOTS)
     with ext.scope(core_mode="vector"):
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 9, TS_SLOTS)
         vpid = pid * 2 + ext.sub_vec_id()
         if ext.sub_vec_id() == 0:
             if pid == 0:
@@ -2044,12 +2150,16 @@ def _fused_megamoe_kernel(
             waitValue=epoch,
         )
         count_ptr_meta = dl.consume_token(count_matrix, tok_meta)
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 10, TS_SLOTS)
         _fused_metadata_tables(
             count_ptr_meta, all_bucket_offsets, send_dest_offsets,
             flags, pipe_flags, epoch, RANK, P, L, FLAG_META, STRIDE,
             TABLE_SRC_READY_BASE, TABLE_DST_READY_BASE,
             vpid, GRID_V,
         )
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 11, TS_SLOTS)
         if PARALLEL_SCATTER:
             _fused_metadata_scatter(
                 topk_idx, bucket_offsets, scatter_map, route_pos,
@@ -2064,6 +2174,9 @@ def _fused_megamoe_kernel(
                 vpid, GRID_V, RANK, P * L,
                 SCATTER_READY_BASE, STRIDE,
             )
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 12, TS_SLOTS)
+            _fused_vec_stamp(ts_ptr, pid, 13, TS_SLOTS)
         _fused_pack_ready_tiles(
             x_rows, x_sfs, topk_weights, bucket_routes,
             send_counts, bucket_offsets, source_offsets,
@@ -2073,12 +2186,16 @@ def _fused_megamoe_kernel(
             vpid, GRID_V, RANK, P, L,
             PACK_READY_BASE, SCATTER_READY_BASE, PACK_H_TILES, STRIDE,
         )
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 14, TS_SLOTS)
 
     # Phase C: dispatch send (UDMA/MTE) on AIV1, which also owns activation
     # and combine.  Shared GMM1 overlaps Phase A and fills the shared UB
     # fixpipe slot for the shared activation epilogue below.
     with ext.scope(core_mode="vector"):
         if ext.sub_vec_id() == 1:
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 19, TS_SLOTS)
             _fused_dispatch_send(
                 packed_x, packed_sf, packed_w,
                 recv_x, recv_sf, recv_w,
@@ -2088,12 +2205,16 @@ def _fused_megamoe_kernel(
                 PACK_READY_BASE, PACK_H_TILES, TABLE_DST_READY_BASE,
                 256 * 1024 * 1024, 256 * 1024 * 1024, 64 * 1024 * 1024,
             )
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 20, TS_SLOTS)
 
     # Shared activation epilogue runs on both AIV sub-blocks after the
     # dispatch send scope; the shared GMM1 Cube scope already overlapped
     # metadata/dispatch and filled the shared UB fixpipe slot.
     if S > 0:
         with ext.scope(core_mode="vector", disable_auto_sync=True):
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 17, TS_SLOTS)
             _fused_shared_gmm1_swiglu_quant_epilogue(
                 shared_act_fp8, shared_act_sf, pipe_flags, limit,
                 B, I_S, S, pid, GRID, TILE_BN, RANK, STRIDE,
@@ -2101,6 +2222,8 @@ def _fused_megamoe_kernel(
                 SHARED_UB_READY_EVENT, SHARED_UB_FREE_EVENT,
                 shared_ub_gate, shared_ub_up,
             )
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 18, TS_SLOTS)
     # Phase D: routed GMM1 -> direct-UB SwiGLU/quant -> routed GMM2.
     #   Cube (AIC):    dispatch wait/consume, then routed GMM1 tiles with
     #                  direct fixpipe L0C -> UB handoff; GMM2 tiles wait on
@@ -2109,14 +2232,21 @@ def _fused_megamoe_kernel(
     #                  GMM1 tile from UB; AIV0 relays ADD counters, AIV1
     #                  publishes the per-tile sequence and owns combine.
     with ext.scope(core_mode="cube", disable_auto_sync=True):
+        if TIMING:
+            _fused_cube_stamp(ts_ptr, pid, 23, TS_SLOTS)
         _fused_gmm1_swiglu_quant_cube(
             recv_x, recv_sf, w1_data, w1_scale, expert_offsets,
             pipe_flags, flags, epoch, H, I_R, pid,
             GRID, TILE_BN, TILE_BK_G1, L, RANK, P, STRIDE,
             FLAG_DISPATCH, LOCAL_DISPATCH_SLOT,
             UB_READY_EVENT, UB_FREE_EVENT, ub_gate, ub_up,
+            ts_cube_row, TIMING,
         )
+        if TIMING:
+            _fused_cube_stamp(ts_ptr, pid, 24, TS_SLOTS)
     with ext.scope(core_mode="vector"):
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 25, TS_SLOTS)
         _fused_gmm1_swiglu_quant_epilogue(
             act_fp8, act_sf, recv_w, expert_offsets, mblock_offsets,
             pipe_flags, flags, limit, I_R, epoch, pid,
@@ -2125,6 +2255,8 @@ def _fused_megamoe_kernel(
             ROUTED_RELAY_BASE, RELAY_SLOTS,
             UB_READY_EVENT, UB_FREE_EVENT, ub_gate, ub_up,
         )
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 26, TS_SLOTS)
     # Vector role work after routed GMM1 activation: AIV0 publishes GMM2
     # completion counters, AIV1 handles shared activation and combine.
     with ext.scope(core_mode="vector"):
@@ -2140,6 +2272,8 @@ def _fused_megamoe_kernel(
                     SHARED_G2_EVENT, SHARED_OUT_BASE, STRIDE, RANK,
                 )
         else:
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 29, TS_SLOTS)
             _fused_combine_send(
                 routed_out, returned, recv_counts, source_offsets,
                 expert_offsets, mblock_offsets, all_bucket_offsets,
@@ -2148,9 +2282,14 @@ def _fused_megamoe_kernel(
                 STRIDE, TABLE_SRC_READY_BASE, SELF_COMBINE_SLOT,
                 128 * 1024 * 1024, ROUTED_STRIDE,
             )
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 30, TS_SLOTS)
     # Phase H: finalize/reduce overlaps remaining Cube work; no phase-wide
     # barrier sits between compute/combine and finalize.
     with ext.scope(core_mode="vector"):
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 35, TS_SLOTS)
+        ts_vec_row = ts_ptr + (pid * 3 + 1 + ext.sub_vec_id()) * TS_SLOTS
         _fused_finalize(
             returned, scatter_map, topk_weights, shared_out,
             out_y, expert_counts, stats, flags, pipe_flags,
@@ -2159,29 +2298,54 @@ def _fused_megamoe_kernel(
             RANK, P, L, K, S,
             TOPK_WEIGHTS_TYPE, SCALE_ROUTED, ADD_STATS, FLAG_COMBINE, STRIDE,
             SELF_COMBINE_SLOT, SHARED_OUT_BASE, TILE_BN,
+            ts_vec_row, TIMING,
         )
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 36, TS_SLOTS)
     with ext.scope(core_mode="cube"):
+        if TIMING:
+            _fused_cube_stamp(ts_ptr, pid, 31, TS_SLOTS)
         _fused_gmm2_cube(
             act_fp8, act_sf, w2_data, w2_scale, routed_out,
             expert_offsets, mblock_offsets, pipe_flags,
             H, I_R, pid, GRID, TILE_BN, TILE_BK_G2, L, STRIDE,
             G2_EVENT, ROUTED_STRIDE,
         )
+        if TIMING:
+            _fused_cube_stamp(ts_ptr, pid, 32, TS_SLOTS)
+            if S > 0:
+                _fused_cube_stamp(ts_ptr, pid, 33, TS_SLOTS)
         _fused_shared_gmm2_cube(
             shared_act_fp8, shared_act_sf, sw2_data, sw2_scale,
             shared_out, B, H, I_S, S, pid, pipe_flags,
             GRID, TILE_BN, TILE_BK_S2, SHARED_BASE, STRIDE,
             SHARED_G2_EVENT,
         )
+        if TIMING:
+            if S > 0:
+                _fused_cube_stamp(ts_ptr, pid, 34, TS_SLOTS)
+            _fused_cube_stamp(ts_ptr, pid, 37, TS_SLOTS)
+    # Vector side records its local-sync-start stamp at the end of finalize.
+    if TIMING:
+        with ext.scope(core_mode="vector", disable_auto_sync=True):
+            _fused_vec_stamp(ts_ptr, pid, 37, TS_SLOTS)
     # Terminal local join (matches AscendC TraceLocalSync): all finalize
     # readers and Cube consumers are done, so reset counters for the next
     # launch only after every core has arrived here.
     ext.sync_block_all("all", 5)
     with ext.scope(core_mode="vector"):
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 38, TS_SLOTS)
         _fused_zero_pipe_flags(
             pipe_flags, PIPE_SLOT_COUNT,
             pid * 2 + ext.sub_vec_id(), GRID_V,
         )
+        if TIMING:
+            _fused_vec_stamp(ts_ptr, pid, 39, TS_SLOTS)
+    if TIMING:
+        with ext.scope(core_mode="cube", disable_auto_sync=True):
+            _fused_cube_stamp(ts_ptr, pid, 38, TS_SLOTS)
+            _fused_cube_stamp(ts_ptr, pid, 39, TS_SLOTS)
 
 
 class FusedMegaMoEPlan:
@@ -2335,6 +2499,7 @@ class FusedMegaMoEPlan:
         self._dummy_i32 = empty((max(int(cfg.L), 1),), torch.int32)
         self._dummy_fp8 = empty((1,), torch.float8_e4m3fn)
         self._dummy_u8 = empty((1,), torch.uint8)
+        self._dummy_i64 = empty((1,), torch.int64)
         if int(cfg.S) > 0:
             self._sw1_data = weights.shared_w1_data
             self._sw1_scale = weights.shared_w1_scale
@@ -2381,6 +2546,7 @@ class FusedMegaMoEPlan:
             dtype=torch.int64,
             device=device,
         )
+        self.timing_shape = (3 * self._grid, int(TRITON_TIMING_ROW_STRIDE))
 
         e = int(cfg.P) * int(cfg.L)
         eb = triton.next_power_of_2(e)
@@ -2393,6 +2559,29 @@ class FusedMegaMoEPlan:
         self._flag_meta = STAGE_METADATA * int(cfg.P)
         self._flag_dispatch = STAGE_DISPATCH * int(cfg.P)
         self._flag_combine = STAGE_COMBINE * int(cfg.P)
+
+    def allocate_timer(self):
+        """Return a fresh zeroed SYS_CNT phase timestamp table for diagnostics."""
+        import torch
+
+        return torch.zeros(
+            self.timing_shape, dtype=torch.int64, device=self.device
+        )
+
+    def _validate_timer(self, timer):
+        import torch
+
+        if (
+            not isinstance(timer, torch.Tensor)
+            or timer.dtype != torch.int64
+            or tuple(int(v) for v in timer.shape) != self.timing_shape
+            or timer.device != self.device
+            or not timer.is_contiguous()
+        ):
+            raise ValueError(
+                "timer must be a contiguous int64 [3*grid, slots] tensor on the "
+                f"buffer device with shape {self.timing_shape}"
+            )
 
     def _validate_forward_inputs(
         self,
@@ -2501,6 +2690,7 @@ class FusedMegaMoEPlan:
         topk_idx=None,
         topk_weights=None,
         cumulative_stats=None,
+        timer=None,
         activation_clamp=_UNSET,
         routed_scaling_factor=_UNSET,
     ):
@@ -2534,6 +2724,13 @@ class FusedMegaMoEPlan:
         sw2_s = self._sw2_scale
         stats_ptr = stats if stats is not None else self._dummy_i32
         add_stats = 1 if stats is not None else 0
+        if timer is not None:
+            self._validate_timer(timer)
+            ts_ptr = timer
+            timing = True
+        else:
+            ts_ptr = self._dummy_i64
+            timing = False
         epoch = buffer.next_epoch()
         grid = (self._grid,)
         _fused_megamoe_kernel[grid](
@@ -2584,6 +2781,7 @@ class FusedMegaMoEPlan:
             self.mblock_offsets,
             self._scratch,
             self.hist_partial,
+            ts_ptr,
             batch,
             hidden,
             int(cfg.I),
@@ -2616,6 +2814,8 @@ class FusedMegaMoEPlan:
             PARALLEL_HISTOGRAM=self.use_parallel_histogram,
             PACK_H_TILES=int((hidden + 1023) // 1024),
             RELAY_SLOTS=int(PIPE_RELAY_SLOTS),
+            TS_SLOTS=int(TRITON_TIMING_ROW_STRIDE),
+            TIMING=timing,
             enable_mixed_cv=True,
             compile_mode="simd",
             disable_auto_inject_block_sync=True,

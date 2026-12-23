@@ -247,7 +247,7 @@ def run(args, config, group):
         rank=rank,
         local_rank=local_rank,
         timer_ranks=timer_ranks,
-        timer_mode="npu_event" if args.timer else None,
+        timer_mode="npu_event+sys_cnt" if args.timer else None,
         host_coordination="torch.distributed",
         device_communication="shmem_udma",
         api="FusedMegaMoEPlan",
@@ -362,6 +362,7 @@ def run(args, config, group):
                     topk_idx=topk_idx,
                     topk_weights=topk_weights,
                     cumulative_stats=stats,
+                    timer=timer,
                 )
 
             prefix = None
@@ -460,6 +461,8 @@ def run(args, config, group):
                 uninstrumented = result.float().cpu().numpy() if args.mode == "accuracy" else None
                 timer_error = None
                 event_us = []
+                timer_buffer = None
+                phase_decoded = None
                 try:
                     torch.npu.synchronize()
                     group.barrier(f"timer before warmup BS={bs}")
@@ -471,11 +474,63 @@ def run(args, config, group):
                         call, torch, config, prefix, timer_ranks, rank
                     )
                     torch.npu.synchronize()
+                    group.barrier(f"timer phase batch BS={bs}")
+                    # Warm the TIMING=True compiled variant once so JIT load
+                    # skew does not appear as route-exchange wait time.  Every
+                    # rank runs the same instrumented variant so cross-rank
+                    # dependency waits are not distorted by heterogeneous code.
+                    warm_timer = plan.allocate_timer()
+                    call(timer=warm_timer)
+                    torch.npu.synchronize()
+                    del warm_timer
+                    group.barrier(f"timer phase warmup complete BS={bs}")
+                    all_timer = plan.allocate_timer()
+                    for _ in range(config["alignment"]["repeats"]):
+                        torch.exp(prefix, out=prefix)
+                    call(timer=all_timer)
+                    torch.npu.synchronize()
+                    if rank in timer_ranks:
+                        from deep_ep_experimental.megamoe_triton.timing import (
+                            decode_timing,
+                        )
+
+                        raw_ticks = all_timer.detach().cpu().numpy().astype(
+                            "<i8", copy=False
+                        )
+                        phase_decoded = decode_timing(
+                            raw_ticks,
+                            rank=rank,
+                            grid=plan.timing_shape[0] // 3,
+                        )
+                        timer_buffer = raw_ticks
+                    del all_timer
+                    group.barrier(f"timer phase complete BS={bs}")
                 except Exception as failure:
                     timer_error = str(failure)
                 _collective_check(group, f"timer BS={bs}", timer_error)
                 timer_dir = args.output_dir / f"bs_{bs}" / "timer"
                 timer_dir.mkdir(parents=True, exist_ok=True)
+                if isinstance(timer_buffer, np.ndarray):
+                    from deep_ep_experimental.megamoe_triton.timing import (
+                        summarize_timing,
+                    )
+
+                    timer_buffer.astype("<i8", copy=False).tofile(
+                        timer_dir / f"rank_{rank}_phase_ticks.bin"
+                    )
+                    (timer_dir / f"rank_{rank}_phase.json").write_text(
+                        json.dumps(phase_decoded, indent=2), encoding="utf-8"
+                    )
+                    phase_summary = summarize_timing(phase_decoded)
+                    print(
+                        f"[TIMER] rank={rank} BS={bs} sys_cnt_envelope="
+                        f"{phase_summary['envelope_us']:.3f}us engine_spans="
+                        f"{ {k: round(v['max_us'], 3) for k, v in phase_summary['engine_spans_us'].items()} } "
+                        "saved",
+                        flush=True,
+                    )
+                else:
+                    phase_summary = None
                 if event_us:
                     summary = dict(
                         mode="npu_event",
@@ -513,6 +568,30 @@ def run(args, config, group):
                     )
                     (timer_dir / "event_summary.json").write_text(
                         json.dumps(timer_summary, indent=2), encoding="utf-8"
+                    )
+                phase_records = group.all_gather(
+                    (rank, phase_summary), f"timer phase records BS={bs}"
+                )
+                if rank == 0:
+                    selected_phase = {
+                        str(record_rank): summary
+                        for record_rank, summary in phase_records
+                        if summary is not None
+                    }
+                    phase_summary_doc = dict(
+                        mode="sys_cnt",
+                        bs=bs,
+                        timer_ranks=timer_ranks,
+                        diagnostic_calls=1,
+                        records=selected_phase,
+                        notes=[
+                            "rank-local raw SYS_CNT ticks; cross-rank clocks are not synchronized",
+                            "diagnostic invocation; excluded from formal performance samples",
+                            "submission stamps do not prove asynchronous completion",
+                        ],
+                    )
+                    (timer_dir / "phase_summary.json").write_text(
+                        json.dumps(phase_summary_doc, indent=2), encoding="utf-8"
                     )
                 if uninstrumented is not None:
                     from deep_ep_experimental.megamoe.reference import error_metrics
@@ -562,7 +641,7 @@ def main():
     parser.add_argument(
         "--timer",
         action="store_true",
-        help="Separate NPU-event timed batch per case (Triton does not expose the fused W4A8 hardware timer)",
+        help="Separate NPU-event timed batch plus one SYS_CNT phase-stamped diagnostic call per case",
     )
     parser.add_argument("--timer-ranks", type=parse_ranks, help="Default: global ranks 0..min(7,EP-1)")
     parser.add_argument("--check-tokens", type=int, default=0, help="Accuracy samples per rank; default 0 checks all")
