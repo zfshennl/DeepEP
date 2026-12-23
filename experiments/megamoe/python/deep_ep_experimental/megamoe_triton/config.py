@@ -23,8 +23,11 @@ LOCAL_HBM_BUDGET_BYTES = 40 * 1024 * 1024 * 1024
 # buffer built with an S=0 geometry can be reused by plans with shared experts.
 MAX_SHARED_EXPERTS = 8
 # Extra local pipe-flag slots beyond the per-mblock counters:
-# metadata-ready and local dispatch-ready.
-PIPE_EXTRA_SLOTS = 2
+# metadata-ready, local dispatch-ready and self-combine-ready.
+PIPE_EXTRA_SLOTS = 3
+# Per-core AIV1 -> AIV0 relay slots for routed/shared activation completion.
+# The current Ascend 950 grid is 32 AIC blocks; keep headroom for larger grids.
+PIPE_RELAY_SLOTS = 128
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -191,7 +194,13 @@ class TritonPlanConfig:
         max_mblocks = (max_recv_rows + 63) // 64 + local
         max_shared_mblocks = MAX_SHARED_EXPERTS * ((b_cap + 31) // 32)
         pack_ready_slots = e * ((h + 1023) // 1024)
-        pipe_extra_slots = PIPE_EXTRA_SLOTS + pack_ready_slots + e + 2 * p
+        pipe_extra_slots = (
+            PIPE_EXTRA_SLOTS
+            + pack_ready_slots
+            + e
+            + 2 * p
+            + 2 * PIPE_RELAY_SLOTS
+        )
         symmetric = {
             "count_matrix_bytes": p * p * local * 8,
             "recv_x_bytes": max_recv_rows * h,
@@ -203,7 +212,7 @@ class TritonPlanConfig:
             # metadata/local dispatch signals, and per-bucket/per-hidden-tile
             # Pack/Scatter ready plus per-source/destination table epochs.
             "pipe_flags_bytes": (
-                2 * max_mblocks + max_shared_mblocks + pipe_extra_slots
+                2 * max_mblocks + 2 * max_shared_mblocks + pipe_extra_slots
             ) * 16 * 4,
         }
         symmetric_required = sum(symmetric.values())

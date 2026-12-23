@@ -45,6 +45,8 @@ def _combine_send_kernel(
 ):
     src = tl.program_id(0)
     if src != rank:
+        # Scalar UDMA posting avoids high-level putmem_nbi's UB/MTE3 staging
+        # event IDs colliding with Triton pipeline event tokens.
         for le in range(L):
             count = tl.load(recv_counts + src * L + le).to(tl.int64)
             if count > 0:
@@ -55,11 +57,12 @@ def _combine_send_kernel(
                 total = count * H
                 for off in range(0, total, MAX_ELEMS):
                     n = tl.minimum(total - off, MAX_ELEMS)
-                    sh.putmem_nbi(
+                    sh.putmem_nbi_lowlevel(
                         returned + dst_row * H + off,
                         gmm2_out + src_row * H + off,
                         (n * 2).to(tl.int32),
                         src,
+                        transport=sh.ACLSHMEM_TRANSPORT_UDMA,
                     )
         sh.quiet_lowlevel(src, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
         dl.notify(

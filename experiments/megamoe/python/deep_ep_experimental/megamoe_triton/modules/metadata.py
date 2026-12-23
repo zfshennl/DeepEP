@@ -68,7 +68,15 @@ def _metadata_kernel(
     sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
     for peer in range(P):
         if peer != rank:
-            sh.putmem_nbi(local_row, local_row, E * 8, peer)
+            # Scalar UDMA posting avoids high-level putmem_nbi's UB/MTE3
+            # staging event IDs colliding with Triton pipeline event tokens.
+            sh.putmem_nbi_lowlevel(
+                local_row,
+                local_row,
+                E * 8,
+                peer,
+                transport=sh.ACLSHMEM_TRANSPORT_UDMA,
+            )
             sh.quiet_lowlevel(peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
             dl.notify(
                 flags + (FLAG_BASE + rank) * SIGNAL_STRIDE,

@@ -5,8 +5,9 @@ Layout contract (matches ``layout.py`` golden):
 
 * Source rows are packed in ``(dst_rank, local_expert)`` bucket order using
   ``metadata.bucket_routes``.
-* Remote buckets are written with UDMA ``putmem_nbi`` to the destination's
-  symmetric ``recv_x / recv_sf / recv_w`` at ``metadata.send_dest_offsets``;
+* Remote buckets are written with explicit UDMA ``putmem_nbi_lowlevel`` to the
+  destination's symmetric ``recv_x / recv_sf / recv_w`` at
+  ``metadata.send_dest_offsets``;
   the destination receive layout is ``[local_expert][source_rank]``.
 * Self traffic uses local MTE copies; UDMA never targets self.
 * Each peer is drained with ``quiet_lowlevel(peer, UDMA)`` before its ready
@@ -115,6 +116,8 @@ def _dispatch_send_kernel(
 ):
     dst = tl.program_id(0)
     if dst != rank:
+        # Scalar UDMA posting avoids high-level putmem_nbi's UB/MTE3 staging
+        # event IDs colliding with Triton pipeline event tokens.
         # putmem_nbi only supports integer/float16/bfloat16 pointer element
         # types on Ascend; reinterpret fp8 payloads as raw bytes for UDMA.
         recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
@@ -128,29 +131,32 @@ def _dispatch_send_kernel(
                 elem_x = count * H
                 for off in range(0, elem_x, MAX_X_ELEMS):
                     n = tl.minimum(elem_x - off, MAX_X_ELEMS)
-                    sh.putmem_nbi(
+                    sh.putmem_nbi_lowlevel(
                         recv_x_u8 + dst_row * H + off,
                         packed_x_u8 + src_row * H + off,
                         n.to(tl.int32),
                         dst,
+                        transport=sh.ACLSHMEM_TRANSPORT_UDMA,
                     )
                 elem_sf = count * SF_COLS
                 for off in range(0, elem_sf, MAX_SF_ELEMS):
                     n = tl.minimum(elem_sf - off, MAX_SF_ELEMS)
-                    sh.putmem_nbi(
+                    sh.putmem_nbi_lowlevel(
                         recv_sf + dst_row * SF_COLS + off,
                         packed_sf + src_row * SF_COLS + off,
                         n.to(tl.int32),
                         dst,
+                        transport=sh.ACLSHMEM_TRANSPORT_UDMA,
                     )
                 if HAS_ROUTE_W:
                     for off in range(0, count, MAX_W_ELEMS):
                         n = tl.minimum(count - off, MAX_W_ELEMS)
-                        sh.putmem_nbi(
+                        sh.putmem_nbi_lowlevel(
                             recv_w + dst_row + off,
                             packed_w + src_row + off,
                             (n * 4).to(tl.int32),
                             dst,
+                            transport=sh.ACLSHMEM_TRANSPORT_UDMA,
                         )
         sh.quiet_lowlevel(dst, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
         dl.notify(

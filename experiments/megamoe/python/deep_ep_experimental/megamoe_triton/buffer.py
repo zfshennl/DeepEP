@@ -27,6 +27,7 @@ from .config import (
     ACLSHMEM_MAX_LOCAL_SIZE,
     MAX_SHARED_EXPERTS,
     PIPE_EXTRA_SLOTS,
+    PIPE_RELAY_SLOTS,
     TritonPlanConfig,
 )
 
@@ -120,6 +121,7 @@ class TritonSymmBuffer:
             + pack_ready_slots
             + int(cfg.num_experts)
             + 2 * self.world_size
+            + 2 * PIPE_RELAY_SLOTS
         )
 
         shapes = [
@@ -134,7 +136,7 @@ class TritonSymmBuffer:
                 (
                     (
                         2 * self.max_mblocks
-                        + self.max_shared_mblocks
+                        + 2 * self.max_shared_mblocks
                         + pipe_extra_slots
                     )
                     * SIGNAL_STRIDE,
