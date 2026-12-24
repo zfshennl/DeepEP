@@ -266,7 +266,10 @@ class TritonPlanConfig:
             "meta_bucket_routes_bytes": max_slots * 8,
             "meta_expert_counts_bytes": local * 8,
             "meta_mblock_offsets_bytes": (local + 1) * 8,
-            "meta_scratch_bytes": e * 8,
+            # MetadataModule uses scratch only for stable scatter; the fused
+            # plan reuses the same ABI pointer for the M256 compute task table
+            # (3 int64 fields per worst-case group slot).
+            "meta_scratch_bytes": max(e, 3 * max_mblocks) * 8,
             # Conservative bound for per-vector-worker partial histograms
             # (64 workers = 32 AIC blocks x 2 vector subcores on Ascend 950).
             "meta_hist_partial_bytes": 64 * e * 8,
