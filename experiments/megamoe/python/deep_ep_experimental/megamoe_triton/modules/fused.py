@@ -33,11 +33,14 @@ same single-kernel contract while improving both structure and pipeline:
    single slot.  Cube no longer waits for the final activation tile at the end
    of a GMM1 scope; outstanding free credits are drained once at the terminal
    join.
-2. Route scatter is a bucket-parallel scalar stable scatter on every plan.
-   The previous ``tl.cumsum`` path is extremely slow and miscompiles for some
-   sparse route patterns in mixed-kernel SIMD compilation; the scalar bucket
-   scan is deterministic, skips empty buckets, and is orders of magnitude
-   faster while remaining trivial for small plans.
+2. Route histogram and route compaction follow AscendC
+   ``RouteOwnedExperts``: every vector worker owns a contiguous global-expert
+   range, scans ``topk_idx`` in 64-lane vector blocks, and compacts matches in
+   deterministic slot order using a 64-bit mask + ctz emission (equivalent to
+   AscendC vector compare + GatherMask/StoreUnAlign).  It avoids both the old
+   per-bucket scalar full-slot scan and the pathologically slow ``tl.cumsum``
+   lowering; the same ownership formula drives both the histogram and the
+   scatter/``scatter_map``/``route_pos``/``bucket_routes`` tables.
 3. GMM2 completion stays on the verified AIV0 ``signal_op ADD`` relay path:
    Cube hands each tile to its paired AIV0 with a block-local event (10/13),
    and AIV0 publishes the per-mblock/per-(s,mt) counters.  Direct Cube
@@ -289,6 +292,30 @@ def _fused_input_quant(
 
 
 @triton.jit
+def _ctz64(x):
+    """Count trailing zero bits of a non-zero scalar int64 bitmask."""
+    low32 = x & 0xFFFFFFFF
+    use_hi = low32 == 0
+    v = tl.where(use_hi, (x >> 32) & 0xFFFFFFFF, low32)
+    pos = tl.where(use_hi, 32, 0).to(tl.int64)
+    c = (v & 0xFFFF) == 0
+    pos = pos + tl.where(c, 16, 0)
+    v = tl.where(c, v >> 16, v)
+    c = (v & 0xFF) == 0
+    pos = pos + tl.where(c, 8, 0)
+    v = tl.where(c, v >> 8, v)
+    c = (v & 0xF) == 0
+    pos = pos + tl.where(c, 4, 0)
+    v = tl.where(c, v >> 4, v)
+    c = (v & 0x3) == 0
+    pos = pos + tl.where(c, 2, 0)
+    v = tl.where(c, v >> 2, v)
+    c = (v & 0x1) == 0
+    pos = pos + tl.where(c, 1, 0)
+    return pos
+
+
+@triton.jit
 def _fused_metadata_hist_partial(
     topk_idx,
     hist_partial,
@@ -299,18 +326,42 @@ def _fused_metadata_hist_partial(
     E: tl.constexpr,
     BLOCK_SLOTS: tl.constexpr,
 ):
-    """Compute each vector worker's partial route histogram without atomics."""
-    EB: tl.constexpr = triton.next_power_of_2(E)
-    eb = tl.arange(0, EB)
+    """AscendC RouteOwnedExperts-style contiguous-expert route histogram.
+
+    Every vector worker owns a contiguous range of global experts and scans
+    ``topk_idx`` in vector blocks, comparing each block against all owned
+    experts at once.  This mirrors AscendC's per-worker ``CompactOwnedExperts``
+    ownership and removes the old all-experts x all-workers partial histogram.
+    Only the owned column range of each worker's ``hist_partial`` row is
+    written; the leader reads each expert from its unique owner row.
+    """
+    HBLOCK: tl.constexpr = 256
+    each = E // GRID
+    extra = E % GRID
+    first = pid * each + tl.where(pid < extra, pid, extra)
+    owned = each + tl.where(pid < extra, 1, 0)
+    OWNED_PAD: tl.constexpr = triton.next_power_of_2((E + GRID - 1) // GRID)
+    oe = tl.arange(0, OWNED_PAD)
+    experts_owned = first + oe
+    valid_owned = oe < owned
+    counts = tl.zeros((OWNED_PAD,), dtype=tl.int32)
     num_slots = B * K
-    counts = tl.zeros((EB,), dtype=tl.int64)
-    for base in range(pid * BLOCK_SLOTS, num_slots, GRID * BLOCK_SLOTS):
-        idx = base + tl.arange(0, BLOCK_SLOTS)
+    offs = tl.arange(0, HBLOCK)
+    for start in range(0, num_slots, HBLOCK):
+        idx = start + offs
         valid = idx < num_slots
-        experts = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int64)
-        matches = (experts[None, :] == eb[:, None]) & valid[None, :]
-        counts += tl.sum(matches.to(tl.int64), axis=1)
-    tl.store(hist_partial + pid * E + eb, counts, mask=eb < E)
+        ids = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int32)
+        match = (
+            (ids[None, :] == experts_owned[:, None])
+            & valid[None, :]
+            & valid_owned[:, None]
+        )
+        counts += tl.sum(match.to(tl.int32), axis=1)
+    tl.store(
+        hist_partial + pid * E + experts_owned,
+        counts.to(tl.int64),
+        mask=valid_owned,
+    )
     sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
 
 
@@ -361,13 +412,26 @@ def _fused_metadata_exchange(
     num_slots = B * K
 
     if PARALLEL_HISTOGRAM:
-        counts = tl.zeros((EB,), dtype=tl.int64)
-        for worker in range(NUM_WORKERS):
-            counts += tl.load(
-                hist_partial + worker * E + eb,
-                mask=eb < E,
-                other=0,
+        # Inverse of the contiguous expert ownership partition used by
+        # _fused_metadata_hist_partial: every expert is read from the unique
+        # worker row that owns it instead of summing NUM_WORKERS rows.
+        each_w = E // NUM_WORKERS
+        extra_w = E % NUM_WORKERS
+        high_span = extra_w * (each_w + 1)
+        if each_w > 0:
+            owner_eb = tl.where(
+                eb < high_span,
+                eb // (each_w + 1),
+                extra_w + (eb - high_span) // each_w,
             )
+        else:
+            owner_eb = eb
+        owner_eb = tl.where(eb < E, owner_eb, 0)
+        counts = tl.load(
+            hist_partial + owner_eb * E + eb,
+            mask=eb < E,
+            other=0,
+        )
     else:
         counts = tl.zeros((EB,), dtype=tl.int64)
         for base in range(0, num_slots, BLOCK_SLOTS):
@@ -538,29 +602,56 @@ def _fused_route_scatter(
     RANK: tl.constexpr,
     E: tl.constexpr,
     SCATTER_READY_BASE: tl.constexpr,
+    META_SLOT: tl.constexpr,
     STRIDE: tl.constexpr,
 ):
-    """Stable slot -> bucket-row permutation, one bucket per vector worker.
+    """AscendC RouteOwnedExperts-style stable route compaction.
 
-    The scalar bucket scan is deterministic, needs no atomics and avoids the
-    very slow SIMD lowering of ``tl.cumsum`` in mixed-kernel compilation.
-    Empty buckets skip the slot scan entirely.
+    The global expert range is partitioned into contiguous ownership blocks,
+    one per vector worker (same formula as AscendC ``RouteOwnedExperts``).
+    Each owner scans ``topk_idx`` once per owned expert in 64-lane vector
+    blocks, packs the match mask into a 64-bit word, and emits only the
+    matched flat route ids in ascending slot order.  This replaces the old
+    per-bucket scalar full-slot scan (O(E * B*K) scalar loads) with vectorized
+    compare + popcount/ctz compaction (O(E * B*K / 64) vector work plus one
+    scalar emission per actual route).
     """
-    for b in range(pid, E, GRID):
-        count = tl.load(send_counts + b).to(tl.int64)
+    each = E // GRID
+    extra = E % GRID
+    first = pid * each + tl.where(pid < extra, pid, extra)
+    owned = each + tl.where(pid < extra, 1, 0)
+    # Acquire the leader-written bucket offsets / counts before reading them.
+    meta_tok = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
+    chain = dl.consume_token(tl.full((), 0, tl.int32), meta_tok)
+    b_offs = dl.consume_token(bucket_offsets, chain)
+    s_cnts = dl.consume_token(send_counts, chain)
+    offs = tl.arange(0, 64)
+    bit_vals = tl.full((64,), 1, tl.int64) << offs.to(tl.int64)
+    for oe_i in range(0, owned):
+        expert = first + oe_i
+        base = tl.load(b_offs + expert).to(tl.int64)
+        count = tl.load(s_cnts + expert).to(tl.int64)
         if count > 0:
-            base = tl.load(bucket_offsets + b)
-            running = tl.full((), 0, tl.int64)
-            for slot in range(0, num_slots):
-                expert = tl.load(topk_idx + slot).to(tl.int64)
-                if expert == b:
-                    row = base + running
+            run_e = tl.full((), 0, tl.int64)
+            for start in range(0, num_slots, 64):
+                idx = start + offs
+                valid = idx < num_slots
+                ids = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int32)
+                match = valid & (ids == expert)
+                mask = tl.sum(tl.where(match, bit_vals, 0))
+                while mask != 0:
+                    bitpos = _ctz64(mask)
+                    slot = start.to(tl.int64) + bitpos
+                    row = base + run_e
                     tl.store(scatter_map + slot, row)
-                    tl.store(route_pos + slot, running)
-                    tl.store(bucket_routes + row, slot.to(tl.int64))
-                    running += 1
+                    tl.store(route_pos + slot, run_e)
+                    tl.store(bucket_routes + row, slot)
+                    run_e += 1
+                    mask = mask & (mask - 1)
         sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-        _signal_epoch_set(pipe_flags, SCATTER_READY_BASE + b, epoch, RANK, STRIDE)
+        _signal_epoch_set(
+            pipe_flags, SCATTER_READY_BASE + expert, epoch, RANK, STRIDE
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2715,7 +2806,7 @@ def _fused_megamoe_kernel(
             scatter_map, route_pos, bucket_routes,
             pipe_flags, epoch, B * K,
             vpid, GRID_V, RANK, E_TOTAL,
-            SCATTER_READY_BASE, STRIDE,
+            SCATTER_READY_BASE, META_SLOT, STRIDE,
         )
         if TIMING:
             _fused_vec_stamp(ts_ptr, pid, 12, TS_SLOTS)
