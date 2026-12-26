@@ -228,6 +228,45 @@ flowchart LR
 
 ---
 
+### 2.5 各模块实际使用的 AIC / AIV 核数
+
+> 默认平台按本仓 `kAic=28` / `kVectorCores=56` 计算（28 个 AIV0 + 28 个 AIV1）。若实际平台 AIC 数为 `C`，把下表的 28 替换为 `C`，AIV1 总数替换为 `C`。
+>
+> 记 `P = EP`、`comm = P - 1`、`activeComm = (P==4 且启用 Direct CLOS+FullMesh 双 QP) ? 2*comm : comm`、`helpers = 28 - activeComm`。DSV4.1 典型值：EP8 为 `comm=activeComm=7, helpers=21`；EP16 为 `comm=activeComm=15, helpers=13`；EP4 为 `comm=3`，单 QP 时 `activeComm=3, helpers=25`，Direct 双 QP 时 `activeComm=6, helpers=22`。
+
+| 模块/函数 | 所属 Phase | AIC 核数 | AIV 核数（AIV0 / AIV1） | 实际使用说明 |
+| --- | --- | --- | --- | --- |
+| `MegaMoeUrmaPrologue` / `ReadGmByPassDCache` | P0 | 28 | 56（28 / 28） | 所有核读取 epoch 并初始化本地状态 |
+| `ResetInvocationFlags` / `QuantizeInputBf16ToMxfp8` / `RouteOwnedExperts` / `InvalidateRouteSummary` | P1 | 0（SyncAll 时 AIC 28 参与） | 56（28 / 28） | reset、量化和专家桶由全部 AIV 分工完成<br>AIC 只做 routeInfo DCCI 和本地 barrier |
+| `RunSharedGmm<true>`（SharedGmm1） | P1 / P3 | 28 | 0（0 / 0） | AIC 按 shared group 分摊 tile<br>DSV4.1 bs≥8192 时 28 个 AIC 都有 tile |
+| `RouteExpertPrefix` | P2 | 0 | 1（1 / 0） | 仅 block0 AIV0 执行前缀和 |
+| `RouteExchange` | P2 | 0 | P（P/2 / P/2） | 仅 `LocalWorkerIndex < P` 的 AIV 发送<br>EP4=4（2/2），EP8=8（4/4），EP16=16（8/8） |
+| `RouteLocalConfig` | P2 | 28（非解耦时） | 56（28 / 28） | 非解耦路径所有 84 核执行<br>解耦路径仅 AIV 56 核执行，AIC 通过 Acquire 读取 |
+| `RunAiv0RouteSummary`（`ReadRouteSource` / `BuildOwnedRouteExperts` / `FinishParallelRouteSummary`） | P3 | 0 | 28（28 / 0） | `ReadRouteSource` 实际活跃 AIV0 为 P 个（EP8=8，EP16=16）<br>`BuildOwnedRouteExperts` 28 个 AIV0 全部参与计数，EP16 实际有专家分片的为 24 个<br>`FinishParallelRouteSummary` 仅 1 个 AIV0（block0） |
+| `WaitRouteSummary` / `AcquireRouteSummary` | P3 / P4 | 28 | 56（28 / 28） | AIC 28 等待并刷新配置<br>AIV0 28 等待接收摘要<br>AIV1 28 在循环中非阻塞 Acquire |
+| `PublishPeerStart` | P3 | 0 | comm（0 / comm） | 仅 primary AIV1 peer owner<br>EP4=3，EP8=7，EP16=15 |
+| `PackOneRound`（S=1 启动 round 0） | P3 | 0 | 28-comm（0 / 28-comm） | 仅 AIV1 helpers<br>EP4=25，EP8=21，EP16=13 |
+| `PackOneRound` / `PackBatch` / `PackPipeline`（S=1 稳态） | P4 | 0 | helpers 或 28 AIV1 | `offloadCommPack=true` 时用 helpers：EP8=21，EP4=25（单 QP）或 22（双 QP）<br>EP16 因 helpers=13<comm=15 关闭 offload，由全部 28 个 AIV1 参与 Pack |
+| `MarkPackWorkerComplete` | P3 / P4 / P8 | 0 | S=1：56（28 / 28）<br>S=0：28（0 / 28） | S=1 由 AIV0 28 + AIV1 28 计数<br>S=0 仅 AIV1 28 计数 |
+| `CooperativePeer` / `TryDispatch` / `TryCombine` / `TryRemote` / `PollSlotCompletions` | P4 / P8 | 0 | activeComm（0 / activeComm） | 每 QP/peer 独占 owner<br>EP4=3 或 6，EP8=7，EP16=15<br>`TrySelf` / 本地 `combRdy` 只由 primary comm 个 owner 执行 |
+| `ObserveIncomingCompletion` / `DirectUrmaQuiet` / `FinishCombinePeer` | P10 | 0 | comm（0 / comm） | 仅 primary AIV1 peer owner 做 finished 观察和最终 Quiet<br>EP4=3，EP8=7，EP16=15<br>EP4 双 QP 的 secondary 在 `TryCombine` 内自行 drain CQ 后通知 primary |
+| `GatherInputScale` / `AreGroupInputsReady` / `IsGatherRingSlotFree` | P5 | 0 | helpers（0 / helpers） | 仅非通信 AIV1 helper 做 scale gather<br>EP4=25 或 22，EP8=21，EP16=13 |
+| `RunCubeAndPrologue` / `RunComputeFragment`（Routed GMM1 / GMM2） | P6 / P7 | 28 | 56（28 / 28） | 每个 block 1 AIC + 1 AIV0（W4 dequant）+ 1 AIV1（FIX 消费）<br>实际有 owned tile 的核 ≤28<br>DSV4.1 大 batch 下通常 28 组全活跃 |
+| `RoutedFixChannel` / `RoutedCompletionConsumer` / `ConsumeIssuedReorders` / `UbRoutedActivation` / `ReorderGmm2TileAsync` | P6 / P7 | 28 | 28（0 / 28） | AIC 28 生产 FIX tile<br>全部 28 个 AIV1 block 按配对关系消费 FIX |
+| `WaitGmm2RingSlots` | P7 | 28 | 0（0 / 0） | 由 AIC 在 GMM2 前检查 ring slot 信用 |
+| `SharedActivationState::TryOne` | P6 / P7 / P8 | 0 | 28（0 / 28） | 全部 28 个 AIV1 block 作为低优先级任务分担 shared 激活 slice<br>DSV4.1 bs≥8192 时 28 核都有任务 |
+| `SharedGmm2` / `RunSharedGmm<false>` | P8 | 28 | 0（0 / 0） | 仅 AIC 执行<br>DSV4.1 bs≥8192 时 28 个 AIC 都有 tile |
+| `PairedReorderedPrefix` / `TryRemote` / `TrySelf` | P8 | 0 | activeComm（0 / activeComm） | 远端 Combine owner 为 activeComm<br>self CV 由 primary comm 个 owner 轮转处理 |
+| `SharedGmm1` / `SharedGmm2` 的 FIX 输出归属 | P1 / P3 / P8 | 28 | 0（0 / 0） | shared 路径 AIC 直接写 GM，不经过配对 AIV1 FIX mailbox |
+| `ReduceGeneric` / `ReduceColumns` / `WaitPackInverseReady` | P9 | 0 | S=1：56（28 / 28）<br>S=0：56-comm（28 / 28-comm） | S=1 全部 AIV0+AIV1 参与归约<br>S=0 排除 comm 个通信 AIV1：EP4=53，EP8=49，EP16=41 |
+| `MarkCubeComplete` | P8 | 28 | 0（0 / 0） | 每个 AIC block 在 routed 完成后加 1 |
+| `MarkReorderComplete` | P8 | 0 | comm（0 / comm） | 仅 primary AIV1 owner 在 self CV 完成后加 1<br>EP4=3，EP8=7，EP16=15 |
+| `TraceLocalSync` / 最终 `SyncAll` | P10 | 28 | 56（28 / 28） | 全部 84 个 AIC/AIV 核参与本地 join |
+| `epoch` 写回 / 解耦 sync 清零 | P10 | 0 | 1（1 / 0） | 仅 block0 AIV0 写 `SYM.epoch` 并清 `SYM.sync1/2` |
+| `RankBarrier` | — | 0 | 0（0 / 0） | 定义存在但当前主路径未调用 |
+
+---
+
 ## 3. Phase 总览
 
 > Phase 按**因果依赖阶段**排列；P4–P9 在真实运行中按 CV/M256 group 交错并发，不是顺序屏障。
@@ -277,6 +316,8 @@ flowchart LR
 ## 4. 分 Phase 详情
 
 > 每个 Phase 在 Actor 任务表之后增加 `函数/操作说明` 表：解释该 Phase 涉及函数/模块的触发方式、内部操作步骤、GM/对称端口、事件产出；同一函数跨 Phase 复用时标注“见 Px”。
+>
+> **实际核数标注**：默认平台 28 AIC / 56 AIV（28 AIV0 + 28 AIV1）。各模块实际使用的 AIC/AIV 核数、EP4/EP8/EP16 取值以及 `activeComm/helpers` 公式见 **§2.5**。
 
 ### Phase 0 — Prologue / Epoch
 
