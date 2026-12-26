@@ -25,8 +25,15 @@ from typing import Any, NamedTuple
 import numpy as np
 
 
-SUPPORTED_FORMATS = ("fp8", "fp4_expanded_fp8")
-IMPLEMENTED_FORMATS = ("fp8", "fp4_expanded_fp8")
+SUPPORTED_FORMATS = ("fp8", "fp4_expanded_fp8", "fp4_packed")
+IMPLEMENTED_FORMATS = SUPPORTED_FORMATS
+NATIVE_W4_FORMAT = "fp4_packed"
+# The AscendC A8W4 0x9C dequant trick emits E4M3 codes for value * 2^-6.
+# AscendC compensates with a fixpipe scale of 64 at the matrix-multiply
+# output.  Since Triton's fixpipe does not expose that scale, native packed W4
+# preparation adds +6 to every E8M0 scale byte (saturating at 254, preserving
+# the 255 NaN code), which is mathematically identical for the dot product.
+NATIVE_W4_SCALE_BIAS = 6
 
 # Exact E2M1 -> E4M3 code table (low nibble = even logical K element).  All 16
 # E2M1 values are representable in E4M3FN; map codes directly, never through
@@ -54,6 +61,31 @@ def _build_fp4_fp8_lut() -> np.ndarray:
 
 
 _FP4_FP8_LUT = _build_fp4_fp8_lut()
+
+
+def weight_logical_shape(data: Any, weight_format: str) -> tuple[int, int, int]:
+    """Return the logical ``(experts, K, N)`` shape of a prepared weight.
+
+    ``fp8``/``fp4_expanded_fp8`` data is stored as ``[E, K, N]``; native
+    ``fp4_packed`` data uses the AscendC ``Weight4BitnZ`` layout
+    ``[E, K/32, N/16, 16, 16]``.
+    """
+    shape = tuple(int(v) for v in data.shape)
+    if weight_format == NATIVE_W4_FORMAT:
+        if len(shape) != 5:
+            raise ValueError(
+                f"native packed W4 data must be 5D [E,K/32,N/16,16,16], got {shape}"
+            )
+        experts, k_blocks, n_blocks, n_in, packed_k = shape
+        if n_in != 16 or packed_k != 16:
+            raise ValueError(
+                "native packed W4 inner dimensions must be [16,16], "
+                f"got shape {shape}"
+            )
+        return experts, k_blocks * 32, n_blocks * 16
+    if len(shape) != 3:
+        raise ValueError(f"prepared weight data must be 3D, got shape {shape}")
+    return shape
 
 
 class WeightPair(NamedTuple):
@@ -111,22 +143,39 @@ class PreparedWeights:
     @property
     def hidden(self) -> int | None:
         if self.w1_data is not None:
-            return int(self.w1_data.shape[1])
+            return weight_logical_shape(self.w1_data, self.routed_format)[1]
         if self.shared_w1_data is not None:
-            return int(self.shared_w1_data.shape[1])
+            return weight_logical_shape(self.shared_w1_data, self.shared_format)[1]
         return None
 
     @property
     def intermediate(self) -> int | None:
         if self.w1_data is not None:
-            return int(self.w1_data.shape[2]) // 2
+            return weight_logical_shape(self.w1_data, self.routed_format)[2] // 2
         return None
 
     @property
     def shared_intermediate(self) -> int | None:
         if self.shared_w1_data is not None:
-            return int(self.shared_w1_data.shape[2]) // 2
+            return weight_logical_shape(self.shared_w1_data, self.shared_format)[2] // 2
         return None
+
+    def projection_shapes(self, *, shared: bool = False):
+        """Return logical ``[(E, K, N), (E, K, N)]`` projection shapes."""
+        fmt = self.shared_format if shared else self.routed_format
+        if shared:
+            if self.shared_w1_data is None:
+                return None
+            return (
+                weight_logical_shape(self.shared_w1_data, fmt),
+                weight_logical_shape(self.shared_w2_data, fmt),
+            )
+        if self.w1_data is None:
+            return None
+        return (
+            weight_logical_shape(self.w1_data, fmt),
+            weight_logical_shape(self.w2_data, fmt),
+        )
 
     @property
     def w1(self) -> WeightPair:
@@ -225,6 +274,39 @@ def _expand_fp4_codes(packed):
     return out
 
 
+def _pack_native_w4(weight):
+    """Pack raw ``[E, N, K/2]`` E2M1 bytes into ``Weight4BitnZ``.
+
+    Layout (AscendC ``MakeLayout<fp8, Weight4BitnZ>``):
+    ``[E, K/32, N/16, 16(n_in), 16(packed k bytes)]`` with the low nibble of
+    each packed byte holding the even logical K element.
+    """
+    torch = _torch()
+    experts, n, k_half = (int(v) for v in weight.shape)
+    if n % 16:
+        raise ValueError(f"native packed W4 N must be divisible by 16, got {n}")
+    if k_half % 16:
+        raise ValueError(
+            f"native packed W4 K/2 must be divisible by 16 (K divisible by 32), got {k_half}"
+        )
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    return (
+        weight.reshape(experts, n // 16, 16, k_half // 16, 16)
+        .permute(0, 3, 1, 2, 4)
+        .contiguous()
+    )
+
+
+def _bias_native_w4_scale(scale):
+    """Compensate the 0x9C ``2^-6`` dequant factor with a +6 E8M0 bias."""
+    torch = _torch()
+    values = scale.to(torch.int16)
+    biased = torch.clamp(values + NATIVE_W4_SCALE_BIAS, max=254)
+    biased = torch.where(values == 255, torch.full_like(biased, 255), biased)
+    return biased.to(torch.uint8).contiguous()
+
+
 def _weight_to_fp8(weight: Any, name: str, *, weight_format: str = "fp8"):
     torch = _torch()
     tensor = _as_torch(weight, name)
@@ -316,18 +398,47 @@ def _prepare_projection(
 ):
     torch = _torch()
     raw_weight, raw_scale = _split_pair(pair, name)
-    weight = _weight_to_fp8(raw_weight, f"{name}.data", weight_format=weight_format)
     squeezed_expert_dim = False
-    if shared:
-        if weight.ndim == 2:
-            squeezed_expert_dim = True
-            weight = weight.unsqueeze(0)
-        elif weight.ndim != 3:
-            raise ValueError(f"{name}.data must be 2D [N,K] or 3D [S,N,K], got {tuple(weight.shape)}")
+    native_src = None
+    if weight_format == NATIVE_W4_FORMAT:
+        weight = _as_torch(raw_weight, f"{name}.data")
+        _assert_nd_storage(weight, f"{name}.data")
+        if weight.dtype != torch.uint8:
+            raise TypeError(
+                f"{name}.data native packed FP4 weight must be uint8, got {weight.dtype}"
+            )
+        if shared:
+            if weight.ndim == 2:
+                squeezed_expert_dim = True
+                weight = weight.unsqueeze(0)
+            elif weight.ndim != 3:
+                raise ValueError(
+                    f"{name}.data must be 2D [N,K/2] or 3D [S,N,K/2], got {tuple(weight.shape)}"
+                )
+        else:
+            if weight.ndim != 3:
+                raise ValueError(f"{name}.data must be 3D [L,N,K/2], got {tuple(weight.shape)}")
+        if not weight.is_contiguous():
+            weight = weight.contiguous()
+        experts, n, k_half = (int(v) for v in weight.shape)
+        k = k_half * 2
+        if k_half % 16:
+            raise ValueError(
+                f"{name}.data K/2 must be divisible by 16 (K divisible by 32), got K={k}"
+            )
+        native_src = weight
     else:
-        if weight.ndim != 3:
-            raise ValueError(f"{name}.data must be 3D [L,N,K], got {tuple(weight.shape)}")
-    experts, n, k = (int(v) for v in weight.shape)
+        weight = _weight_to_fp8(raw_weight, f"{name}.data", weight_format=weight_format)
+        if shared:
+            if weight.ndim == 2:
+                squeezed_expert_dim = True
+                weight = weight.unsqueeze(0)
+            elif weight.ndim != 3:
+                raise ValueError(f"{name}.data must be 2D [N,K] or 3D [S,N,K], got {tuple(weight.shape)}")
+        else:
+            if weight.ndim != 3:
+                raise ValueError(f"{name}.data must be 3D [L,N,K], got {tuple(weight.shape)}")
+        experts, n, k = (int(v) for v in weight.shape)
     if experts <= 0 or n <= 0 or k <= 0:
         raise ValueError(f"{name}.data invalid empty/inverted shape {tuple(weight.shape)}")
     if experts > (8 if shared else 128):
@@ -361,6 +472,36 @@ def _prepare_projection(
         squeezed_expert_dim=squeezed_expert_dim,
     )
 
+    if native_src is not None:
+        if gmm1 and not shared:
+            # Match AscendC _interleave_gate_up_128: routed GMM1's logical N
+            # axis becomes [gate128, up128] per 128-column logical tile so
+            # the AIV0 prologue can emit one contiguous N256 B stage and the
+            # Cube scale loads stay affine/contiguous.
+            blocks = n // 256
+            if n % 256 or blocks < 1:
+                raise ValueError(
+                    f"{name}.data native packed routed GMM1 N must be a positive "
+                    f"multiple of 256 (intermediate divisible by 128), got N={n}"
+                )
+            native_src = (
+                native_src.reshape(experts, 2, blocks, 128, k // 2)
+                .transpose(1, 2)
+                .contiguous()
+                .reshape(experts, n, k // 2)
+            )
+            scale = (
+                scale.reshape(experts, 2, blocks, 128, k // 32)
+                .transpose(1, 2)
+                .contiguous()
+                .reshape(experts, n, k // 32)
+            )
+        packed = _pack_native_w4(native_src)
+        biased_scale = _bias_native_w4_scale(scale)
+        if biased_scale.device != packed.device:
+            raise ValueError(f"{name}.scale device mismatch")
+        return WeightPair(packed, biased_scale), (experts, k, n)
+
     # [E, N, K] -> [E, K, N], preserving E4M3 codes byte-for-byte.
     transposed = weight.transpose(1, 2).contiguous()
     if transposed.dtype == torch.uint8:
@@ -372,26 +513,34 @@ def _prepare_projection(
     return WeightPair(transposed, scale), (experts, k, n)
 
 
-def _validate_projection_pair(p1: WeightPair, p2: WeightPair, name: str, *, shared: bool):
+def _validate_projection_pair(
+    p1: WeightPair, p2: WeightPair, name: str, *, shared: bool, weight_format: str
+):
     torch = _torch()
+    expected_data_dtype = torch.uint8 if weight_format == NATIVE_W4_FORMAT else torch.float8_e4m3fn
+    logical_shapes = []
     for pair, label in ((p1, f"{name}_w1"), (p2, f"{name}_w2")):
         data, scale = pair
         if not isinstance(data, torch.Tensor) or not isinstance(scale, torch.Tensor):
             raise TypeError(f"{label} must contain torch tensors")
-        if data.dtype != torch.float8_e4m3fn:
-            raise TypeError(f"{label}.data must be float8_e4m3fn, got {data.dtype}")
+        if data.dtype != expected_data_dtype:
+            raise TypeError(
+                f"{label}.data must be {expected_data_dtype}, got {data.dtype}"
+            )
         if scale.dtype != torch.uint8:
             raise TypeError(f"{label}.scale must be uint8, got {scale.dtype}")
         if not data.is_contiguous() or not scale.is_contiguous():
             raise ValueError(f"{label} prepared tensors must be contiguous")
         if data.device != scale.device:
             raise ValueError(f"{label} data/scale must share device")
+        try:
+            logical_shapes.append(weight_logical_shape(data, weight_format))
+        except ValueError as error:
+            raise ValueError(f"{label}.data {error}") from error
     w1_data, w1_scale = p1
     w2_data, w2_scale = p2
-    if w1_data.ndim != 3 or w2_data.ndim != 3:
-        raise ValueError(f"{name} prepared weights must be 3D")
-    e1, k1, n1 = (int(v) for v in w1_data.shape)
-    e2, k2, n2 = (int(v) for v in w2_data.shape)
+    e1, k1, n1 = logical_shapes[0]
+    e2, k2, n2 = logical_shapes[1]
     if e1 <= 0 or e2 != e1:
         raise ValueError(f"{name} prepared expert counts differ")
     if n1 % 2:
@@ -441,11 +590,19 @@ def _validate_prepared(prepared: PreparedWeights):
     if not any(v is not None for v in routed_fields) and not any(v is not None for v in shared_fields):
         raise ValueError("PreparedWeights contains no routed or shared weights")
     if all(v is not None for v in routed_fields):
-        _validate_projection_pair(prepared.w1, prepared.w2, "routed", shared=False)
+        _validate_projection_pair(
+            prepared.w1, prepared.w2, "routed", shared=False,
+            weight_format=prepared.routed_format,
+        )
     if all(v is not None for v in shared_fields):
-        _validate_projection_pair(prepared.shared_w1, prepared.shared_w2, "shared", shared=True)
+        _validate_projection_pair(
+            prepared.shared_w1, prepared.shared_w2, "shared", shared=True,
+            weight_format=prepared.shared_format,
+        )
     if prepared.has_routed and prepared.has_shared:
-        if prepared.hidden != int(prepared.shared_w1_data.shape[1]):
+        if prepared.hidden != weight_logical_shape(
+            prepared.shared_w1_data, prepared.shared_format
+        )[1]:
             raise ValueError("routed and shared weights must share the same hidden width")
         routed_dev = prepared.w1_data.device
         if prepared.shared_w1_data.device != routed_dev:
@@ -470,8 +627,15 @@ def prepare_weights_triton(
     2D weights are normalized to ``[1, N, K]``.  For
     ``format="fp4_expanded_fp8"`` data is packed uint8 E2M1 with shape
     ``[..., N, K//2]`` (low nibble = even K) and is expanded offline to E4M3
-    codes with the same E8M0 scale bytes.  Scales are raw E8M0 bytes reshaped
-    to N-major ``[E, N, K/32]`` uint8.
+    codes with the same E8M0 scale bytes.  ``format="fp4_packed"`` keeps raw
+    packed E2M1 bytes and prepares the native AscendC ``Weight4BitnZ`` layout
+    ``[E, K/32, N/16, 16, 16]`` for the AIV0 W4 dequant prologue, adding +6 to
+    each E8M0 scale byte to compensate the 0x9C ``2^-6`` dequant factor.
+    Routed GMM1 native data and scales additionally use the AscendC
+    ``_interleave_gate_up_128`` N-axis order ``[gate128, up128]`` per logical
+    128-column tile so one N256 L1 B stage is contiguous.
+    Scales are raw E8M0 bytes reshaped to N-major ``[E, N, K/32]`` uint8
+    (apart from the documented native packed +6 bias).
 
     ``format`` is the default for both sides; ``routed_format`` and
     ``shared_format`` override it independently so mixed layouts (DSV4.1 routed

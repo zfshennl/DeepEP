@@ -148,6 +148,31 @@ def _cases():
             seed=206,
             id_dtype=torch.int64,
         ),
+        dict(
+            name="native_w4_bf16_b17_s1",
+            batch=17,
+            S=1,
+            I_s=256,
+            clamp=10.0,
+            topk_type=0,
+            kind="bf16",
+            routed_format="fp4_packed",
+            shared_format="fp8",
+            seed=207,
+            id_dtype=torch.int64,
+        ),
+        dict(
+            name="native_w4_fp8_b5_s0_type1",
+            batch=5,
+            S=0,
+            I_s=None,
+            clamp=None,
+            topk_type=1,
+            routed_format="fp4_packed",
+            shared_format="fp8",
+            seed=208,
+            id_dtype=torch.int32,
+        ),
     ]
 
 

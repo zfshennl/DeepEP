@@ -10,7 +10,10 @@ Launch with torchrun, not as a plain python script::
 
 The CLI, config schema, input generation and result layout follow
 ``deep_ep_experimental.megamoe.benchmark``; the measured operator is the
-single-launch ``FusedMegaMoEPlan`` W8A8/W4A8-expanded Triton kernel.
+single-launch ``FusedMegaMoEPlan`` W8A8/W4A8 Triton kernel.  Routed weights
+default to the native AscendC ``Weight4BitnZ`` packed W4 prologue format
+(``fp4_packed``); ``--routed-format fp4_expanded_fp8`` keeps the previous
+offline-expanded A/B path.
 """
 
 from __future__ import annotations
@@ -187,6 +190,7 @@ def run(args, config, group):
             args.mode,
             args.input,
             args.routing,
+            args.routed_format,
             args.timer,
             args.timer_ranks,
             args.check_tokens,
@@ -232,7 +236,7 @@ def run(args, config, group):
 
     local_rank = int(os.environ["LOCAL_RANK"])
     shared_weight_bits = config["shared_weight_bits"]
-    routed_format = "fp4_expanded_fp8"
+    routed_format = args.routed_format
     shared_format = "fp8" if shared_weight_bits == 8 else "fp4_expanded_fp8"
     try:
         build = json.loads(files("deep_ep").joinpath("_build_info.json").read_text())
@@ -255,7 +259,11 @@ def run(args, config, group):
         numerical_contract="triton_w8a8_bf16_roundtrip_v1",
         measurement="full_moe",
         weight_storage=dict(
-            routed="FP4_E2M1->FP8_E4M3" if routed_format == "fp4_expanded_fp8" else "FP8_E4M3",
+            routed={
+                "fp4_packed": "FP4_E2M1_packed_Weight4BitnZ",
+                "fp4_expanded_fp8": "FP4_E2M1->FP8_E4M3",
+                "fp8": "FP8_E4M3",
+            }[routed_format],
             shared="FP8_E4M3" if shared_format == "fp8" else "FP4_E2M1->FP8_E4M3",
         ),
         created_utc=datetime.now(timezone.utc).isoformat(),
@@ -626,6 +634,12 @@ def main():
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8"), default="bf16")
+    parser.add_argument(
+        "--routed-format",
+        choices=("fp4_packed", "fp4_expanded_fp8"),
+        default="fp4_packed",
+        help="Routed W4 weight format: native AIV0 Weight4BitnZ prologue or offline FP8 expansion",
+    )
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed"),

@@ -169,6 +169,32 @@ def _fused_cases():
             seed=49,
             id_dtype=torch.int64,
         ),
+        dict(
+            name="s0_native_w4_bf16_b17",
+            batch=17,
+            S=0,
+            I_s=None,
+            clamp=None,
+            kind="bf16",
+            topk_type=0,
+            routing="random",
+            seed=50,
+            id_dtype=torch.int64,
+            routed_format="fp4_packed",
+        ),
+        dict(
+            name="s1_native_w4_fp8_b5",
+            batch=5,
+            S=1,
+            I_s=256,
+            clamp=10.0,
+            kind="fp8",
+            topk_type=0,
+            routing="random",
+            seed=51,
+            id_dtype=torch.int32,
+            routed_format="fp4_packed",
+        ),
     ]
 
 
@@ -302,8 +328,10 @@ def test_fused_pipeline(rank, world, local_experts, buffer, fixtures):
                         [unpack_weight((r2_data[s], r2_scale[s]), fp8=True) for s in range(s_count)]
                     ),
                 )
+        routed_format = case.get("routed_format", "fp8")
         prepared = m2._prepare_device_weights(
-            rank, world, local_experts, HIDDEN, INTERMEDIATE, cfg, fixtures
+            rank, world, local_experts, HIDDEN, INTERMEDIATE, cfg, fixtures,
+            routed_format=routed_format, shared_format="fp8",
         )
         if case["name"] == "s1_fp8_b1_clamp0":
             plan = TritonMegaMoEPlan(cfg, prepared, buffer=buffer, single_kernel=True)
@@ -320,7 +348,8 @@ def test_fused_pipeline(rank, world, local_experts, buffer, fixtures):
         got = out.float().cpu().numpy()
         if batch > 0:
             expected = m2._pipeline_cpu_golden(
-                x_deq, routes, weights, rank, world, local_experts, HIDDEN, cfg, fixtures
+                x_deq, routes, weights, rank, world, local_experts, HIDDEN, cfg, fixtures,
+                routed_format=routed_format,
             )
             metrics = golden_error_metrics(got, expected)
             if not compare(got, expected)["passed"]:

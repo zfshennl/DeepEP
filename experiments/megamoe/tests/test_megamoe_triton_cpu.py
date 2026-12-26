@@ -708,3 +708,162 @@ def test_timing_slot_schema_and_decoder():
     bad[1, slot["dispatch_done"]] = 1001
     with pytest.raises(ValueError, match="precedes start"):
         decode_timing(bad, rank=0, grid=2)
+
+
+def test_prepare_fp4_packed_native_weight4bitnz_and_scale_bias():
+    hidden, intermediate, routed, shared = 256, 128, 2, 1
+    raw_r1, raw_r2 = make_weights(routed, hidden, intermediate, 71, native_fp8=False)
+    raw_s1, raw_s2 = make_weights(shared, hidden, intermediate, 72, native_fp8=True)
+    prepared = prepare_weights_triton(
+        l1_weights=(torch.from_numpy(raw_r1[0].copy()), torch.from_numpy(raw_r1[1].copy())),
+        l2_weights=(torch.from_numpy(raw_r2[0].copy()), torch.from_numpy(raw_r2[1].copy())),
+        shared_l1_weights=(torch.from_numpy(raw_s1[0].copy()), torch.from_numpy(raw_s1[1].copy())),
+        shared_l2_weights=(torch.from_numpy(raw_s2[0].copy()), torch.from_numpy(raw_s2[1].copy())),
+        routed_format="fp4_packed",
+        shared_format="fp8",
+    )
+    assert prepared.format == "mixed"
+    assert prepared.routed_format == "fp4_packed"
+    assert prepared.shared_format == "fp8"
+    assert prepared.hidden == hidden
+    assert prepared.intermediate == intermediate
+    assert prepared.validate() is prepared
+    assert prepared.w1_data.dtype == torch.uint8
+    assert tuple(prepared.w1_data.shape) == (
+        routed, hidden // 32, (2 * intermediate) // 16, 16, 16
+    )
+    assert tuple(prepared.w2_data.shape) == (
+        routed, intermediate // 32, hidden // 16, 16, 16
+    )
+    assert tuple(prepared.w1_scale.shape) == (routed, 2 * intermediate, hidden // 32)
+    assert tuple(prepared.w2_scale.shape) == (routed, hidden, intermediate // 32)
+    assert prepared.w1_data.is_contiguous() and prepared.w2_data.is_contiguous()
+    assert prepared.w1_scale.dtype == torch.uint8 and prepared.w2_scale.dtype == torch.uint8
+
+    # Routed GMM1 uses AscendC _interleave_gate_up_128 N order before packing.
+    r1_interleaved = (
+        torch.from_numpy(raw_r1[0])
+        .reshape(routed, 2, (2 * intermediate) // 256, 128, hidden // 2)
+        .transpose(1, 2)
+        .contiguous()
+        .reshape(routed, 2 * intermediate, hidden // 2)
+    )
+    expected1 = (
+        r1_interleaved
+        .reshape(routed, 2 * intermediate // 16, 16, hidden // 32, 16)
+        .permute(0, 3, 1, 2, 4)
+        .contiguous()
+    )
+    expected2 = (
+        torch.from_numpy(raw_r2[0])
+        .reshape(routed, hidden // 16, 16, intermediate // 32, 16)
+        .permute(0, 3, 1, 2, 4)
+        .contiguous()
+    )
+    np.testing.assert_array_equal(prepared.w1_data.numpy(), expected1.numpy())
+    np.testing.assert_array_equal(prepared.w2_data.numpy(), expected2.numpy())
+    r1_scale_interleaved = (
+        torch.from_numpy(raw_r1[1])
+        .reshape(routed, 2, (2 * intermediate) // 256, 128, hidden // 32)
+        .transpose(1, 2)
+        .contiguous()
+        .reshape(routed, 2 * intermediate, hidden // 32)
+    )
+    np.testing.assert_array_equal(
+        prepared.w1_scale.numpy(),
+        np.minimum(r1_scale_interleaved.numpy().astype(np.int16) + 6, 254).astype(np.uint8),
+    )
+    np.testing.assert_array_equal(
+        prepared.w2_scale.numpy(),
+        np.minimum(raw_r2[1].reshape(routed, hidden, intermediate // 32).astype(np.int16) + 6, 254).astype(np.uint8),
+    )
+    # Shared FP8 bytes remain untouched.
+    np.testing.assert_array_equal(
+        prepared.shared_w1_data.view(torch.uint8).numpy(),
+        np.ascontiguousarray(raw_s1[0].transpose(0, 2, 1)),
+    )
+    np.testing.assert_array_equal(
+        prepared.shared_w1_scale.numpy(),
+        np.ascontiguousarray(raw_s1[1]).reshape(shared, 2 * intermediate, hidden // 32),
+    )
+
+    # The packed layout can be inverted back to the exact raw packed bytes.
+    back1 = (
+        prepared.w1_data.permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .reshape(routed, intermediate * 2, hidden // 2)
+    )
+    back2 = (
+        prepared.w2_data.permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .reshape(routed, hidden, intermediate // 2)
+    )
+    np.testing.assert_array_equal(back1.numpy(), r1_interleaved.numpy())
+    np.testing.assert_array_equal(back2.numpy(), raw_r2[0])
+
+    # 2D shared native packing normalizes to S=1 as well.
+    two_d = prepare_weights_triton(
+        shared_l1_weights=(
+            torch.from_numpy(raw_r1[0][0].copy()),
+            torch.from_numpy(raw_r1[1][0].copy()),
+        ),
+        shared_l2_weights=(
+            torch.from_numpy(raw_r2[0][0].copy()),
+            torch.from_numpy(raw_r2[1][0].copy()),
+        ),
+        format="fp4_packed",
+    )
+    assert tuple(two_d.shared_w1_data.shape) == (
+        1, hidden // 32, (2 * intermediate) // 16, 16, 16
+    )
+    assert two_d.shared_intermediate == intermediate
+    np.testing.assert_array_equal(
+        two_d.shared_w1_data[0].numpy(), expected1[0].numpy()
+    )
+
+
+def test_prepare_fp4_packed_scale_bias_saturates_and_preserves_nan():
+    hidden, intermediate = 128, 128
+    # Hidden=128, K/32=4 scale bytes; fill with boundary values.
+    raw_w1 = torch.zeros((1, 2 * intermediate, hidden // 2), dtype=torch.uint8)
+    raw_w2 = torch.zeros((1, hidden, intermediate // 2), dtype=torch.uint8)
+    scale1 = torch.full((1, 2 * intermediate, hidden // 32), 250, dtype=torch.uint8)
+    scale2 = torch.full((1, hidden, intermediate // 32), 255, dtype=torch.uint8)
+    scale1[0, 0, 0] = 255
+    scale1[0, 0, 1] = 249
+    prepared = prepare_weights_triton(
+        l1_weights=(raw_w1, scale1),
+        l2_weights=(raw_w2, scale2),
+        format="fp4_packed",
+    )
+    scale1_interleaved = (
+        scale1.reshape(1, 2, (2 * intermediate) // 256, 128, hidden // 32)
+        .transpose(1, 2)
+        .contiguous()
+        .reshape(1, 2 * intermediate, hidden // 32)
+    )
+    expected1 = torch.full_like(scale1_interleaved, 254)
+    # scale1[0,0,0] (gate row0,k0) maps to interleaved row0,k0; [0,0,1] maps row0,k1
+    expected1[0, 0, 0] = 255
+    expected1[0, 0, 1] = 254
+    assert torch.equal(prepared.w1_scale, expected1)
+    assert torch.equal(prepared.w2_scale, torch.full_like(scale2, 255))
+
+    with pytest.raises(TypeError):
+        prepare_weights_triton(
+            l1_weights=(
+                torch.zeros((1, 2 * intermediate, hidden), dtype=torch.float8_e4m3fn),
+                scale1,
+            ),
+            l2_weights=(raw_w2, scale2),
+            format="fp4_packed",
+        )
+    with pytest.raises(ValueError):
+        prepare_weights_triton(
+            l1_weights=(
+                torch.zeros((1, 2 * intermediate, (hidden - 16) // 2), dtype=torch.uint8),
+                scale1[:, :, : (hidden - 16) // 32],
+            ),
+            l2_weights=(raw_w2, scale2),
+            format="fp4_packed",
+        )

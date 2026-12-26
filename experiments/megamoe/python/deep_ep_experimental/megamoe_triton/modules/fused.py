@@ -60,6 +60,8 @@ import triton_dist.language as dl
 import triton.language.extra.cann.extension as ext
 from triton.language.extra.cann.extension import semantic as _cann_semantic
 from triton.language.extra.cann.extension.core import builtin as _tl_builtin
+from triton.language.core import builtin as _core_builtin, _unwrap_if_constexpr
+from triton._C.libtriton.ascend import ir as _ascend_ir
 from triton_dist.language.extra import libshmem_device as sh
 
 from deep_ep_experimental.megamoe.numerics import (
@@ -103,6 +105,129 @@ def _fixpipe_f322bf16(
         ext.FixpipePreReluMode.NO_RELU,
         _semantic,
     )
+
+
+def _fused_tla_builder(generator):
+    """Lazily create the TLA builder bound to the main codegen context."""
+    builder = getattr(generator, "_fused_tla_builder", None)
+    if builder is None:
+        opts = getattr(getattr(generator, "builder", None), "options", None)
+        arch = getattr(opts, "arch", "") or ""
+        builder = _ascend_ir.tla_builder(generator.context, arch)
+        generator._fused_tla_builder = builder
+    return builder
+
+
+def _fused_emit_intra(semantic, generator, is_set, pipe, flagid):
+    """Emit one physical A5 INTRA counter set/wait (no partner offset).
+
+    Logical ``ext.sync_block_*`` accesses both AIV counters in mixed kernels,
+    which is unsuitable for AIV0-only W4 prologue credits and AIC->AIV1
+    group handoff.  This uses the TLA builder's MODE.INTRA path directly with
+    the main builder insertion point.
+    """
+    pipe = _unwrap_if_constexpr(pipe)
+    flag = _unwrap_if_constexpr(flagid)
+    main = semantic.builder
+    tb = _fused_tla_builder(generator)
+    saved_ip = main.get_insertion_point()
+    saved_loc = main.get_loc()
+    try:
+        for attempt in range(2):
+            try:
+                tb.restore_insertion_point(saved_ip)
+                if saved_loc:
+                    tb.set_loc(saved_loc)
+                if isinstance(flag, tl.tensor):
+                    value = flag.handle
+                    if value.get_type() != main.get_int64_ty():
+                        value = main.create_int_cast(
+                            value, main.get_int64_ty(), flag.dtype.is_int_signed()
+                        )
+                    arg = value
+                else:
+                    arg = int(flag)
+                fn = tb.create_tla_block_set_flag if is_set else tb.create_tla_block_wait_flag
+                fn(3, pipe, arg)
+                break
+            except ValueError as error:
+                # ext.scope performs a vector-dry-run of cube bodies before
+                # the real cube pass; cube-only pipes are rejected there.
+                if attempt == 0 and "not supported by the enclosing vector core" in str(error):
+                    pipe = "PIPE_S"
+                    continue
+                if attempt == 0 and "flagid must be in [0, 15]" in str(error):
+                    pipe = "PIPE_S"
+                    arg = int(flag) & 15
+                    continue
+                raise
+    finally:
+        main.restore_insertion_point(saved_ip)
+        if saved_loc:
+            main.set_loc(saved_loc)
+
+
+@_core_builtin
+def _fused_intra_set(pipe, flagid, _semantic=None, _generator=None):
+    _fused_emit_intra(_semantic, _generator, True, pipe, flagid)
+
+
+@_core_builtin
+def _fused_intra_wait(pipe, flagid, _semantic=None, _generator=None):
+    _fused_emit_intra(_semantic, _generator, False, pipe, flagid)
+
+
+def _fused_emit_set_atomic(semantic, generator, kind):
+    main = semantic.builder
+    tb = _fused_tla_builder(generator)
+    saved_ip = main.get_insertion_point()
+    saved_loc = main.get_loc()
+    try:
+        tb.restore_insertion_point(saved_ip)
+        if saved_loc:
+            tb.set_loc(saved_loc)
+        tb.create_tla_set_atomic(kind, tl.int32.to_ir(main))
+    finally:
+        main.restore_insertion_point(saved_ip)
+        if saved_loc:
+            main.set_loc(saved_loc)
+
+
+@_core_builtin
+def _fused_atomic_add_on(_semantic=None, _generator=None):
+    _fused_emit_set_atomic(_semantic, _generator, "add")
+
+
+@_core_builtin
+def _fused_atomic_off(_semantic=None, _generator=None):
+    _fused_emit_set_atomic(_semantic, _generator, "none")
+
+
+@_core_builtin
+def _fused_pipe_barrier_mte3(_semantic=None, _generator=None):
+    main = _semantic.builder
+    tb = _fused_tla_builder(_generator)
+    saved_ip = main.get_insertion_point()
+    saved_loc = main.get_loc()
+    try:
+        tb.restore_insertion_point(saved_ip)
+        if saved_loc:
+            tb.set_loc(saved_loc)
+        tb.create_tla_barrier("PIPE_MTE3")
+    finally:
+        main.restore_insertion_point(saved_ip)
+        if saved_loc:
+            main.set_loc(saved_loc)
+
+
+@triton.jit
+def _fused_gm_atomic_add_one(ptr):
+    """Atomic ADD of one int32 into a 64-byte slot via MTE3 atomic mode."""
+    with ext.scope(core_mode="vector", disable_auto_sync=True):
+        _fused_atomic_add_on()
+        idx = tl.arange(0, 1)
+        tl.store(ptr + idx, tl.full((1,), 1, tl.int32))
+        _fused_atomic_off()
 
 
 @triton.jit
@@ -1284,6 +1409,680 @@ def _fused_shared_gmm1_epilogue(
                         ext.sync_block_set(
                             "vector", "cube", SHARED_UB_FREE_EVENT,
                             ext.PIPE.PIPE_MTE3, ext.PIPE.PIPE_FIX,
+                        )
+
+
+@triton.jit
+def _fused_w4_load_tile(
+    w_ptr,
+    expert64,
+    k_start,
+    n_start,
+    N_total,
+    K_total,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """Load one packed Weight4BitnZ tile and dequantize to FP8 nZ order.
+
+    The AscendC 0x9C shift/mask trick maps each E2M1 nibble to the E4M3 code
+    for ``value * 2^-6``.  The matching x64 compensation is applied at weight
+    preparation time by biasing the E8M0 scale bytes by +6 (documented in
+    ``weights.py``), so no fixpipe scale is needed in the kernel.
+
+    The returned ``[1, BN, BK]`` tensor contains exactly ``[BK/32, BN, 32]``
+    flat bytes, the FP8 nZ layout consumed by the Cube L1 B stage.
+    """
+    KB: tl.constexpr = BK // 32
+    k_blocks = (k_start // 32).to(tl.int64) + tl.arange(0, KB).to(tl.int64)
+    cols = tl.arange(0, BN * 16)
+    n_total64 = N_total.to(tl.int64)
+    k_total64 = K_total.to(tl.int64)
+    valid_cols = tl.maximum(
+        tl.minimum((N_total - n_start) * 16, BN * 16), 0
+    )
+    base = expert64 * (k_total64 * n_total64 // 2)
+    offs = (
+        base
+        + k_blocks[:, None] * (n_total64 * 16)
+        + (n_start.to(tl.int64) * 16 + cols.to(tl.int64))[None, :]
+    )
+    mask = (tl.arange(0, KB)[:, None] >= 0) & (cols[None, :] < valid_cols)
+    packed = tl.load(w_ptr + offs, mask=mask, other=0)
+    p = packed.to(tl.int8, bitcast=True)
+    m9c = tl.full((), -100, tl.int8)
+    hi = (p >> tl.full((), 2, tl.int8)) & m9c
+    lo = ((p << tl.full((), 4, tl.int8)) >> tl.full((), 2, tl.int8)) & m9c
+    tile = tl.interleave(lo, hi).to(tl.float8e4nv, bitcast=True)
+    return tl.reshape(tile, (1, BN, BK))
+
+
+@triton.jit
+def _fused_w4_emit_b_tile(
+    w_ptr,
+    expert64,
+    k_start,
+    n_start,
+    N_total,
+    K_total,
+    b_l1,
+    slot,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    BEMPTY_BASE: tl.constexpr,
+    BFULL_BASE: tl.constexpr,
+):
+    """AIV0 producer: wait BEmpty, dequantize into UB, copy to L1, set BFull."""
+    with ext.scope(core_mode="vector", disable_auto_sync=True):
+        _fused_intra_wait("PIPE_MTE3", BEMPTY_BASE + slot)
+        tile = _fused_w4_load_tile(
+            w_ptr, expert64, k_start, n_start, N_total, K_total, BN, BK
+        )
+        dest = bl.subview(b_l1, [slot, 0, 0], [1, BN, BK], [1, 1, 1])
+        ext.copy(bl.to_buffer(tile, ext.ascend_address_space.UB), dest)
+        _fused_intra_set("PIPE_MTE3", BFULL_BASE + slot)
+
+
+@triton.jit
+def _fused_gated_gmm1_accumulate_w4(
+    x_ptr,
+    x_sf_ptr,
+    w_sf_ptr,
+    offs_m,
+    row_mask,
+    n_offset,
+    I_DIM,
+    H,
+    k_blocks,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    b_l1,
+    b_seq,
+    BFULL_BASE: tl.constexpr,
+    BEMPTY_BASE: tl.constexpr,
+):
+    """Fused gate/up W4 GMM1 accumulation consuming AIV0 N256 L1 B stages.
+
+    Prepared routed GMM1 native weights/scales use the AscendC
+    ``_interleave_gate_up_128`` order, so the N256 B tile and scale rows for a
+    logical N128 tile (``out_base = nt * 256``) are contiguous.
+    """
+    STAGES: tl.constexpr = 4
+    BN2: tl.constexpr = 2 * BN
+    KG: tl.constexpr = BK // 32
+    k_iters = H // BK
+    offs_k = tl.arange(0, BK)
+    offs_kb = tl.arange(0, KG)
+    rows64 = offs_m.to(tl.int64)
+    row_ids = tl.arange(0, BN2)
+    n_idx = n_offset + row_ids
+    n_valid = n_idx < (2 * I_DIM)
+    acc = tl.zeros((BM, BN2), dtype=tl.float32)
+    for kk in range(0, k_iters):
+        k_ofs = kk * BK
+        kb = kk * KG + offs_kb
+        x_tile = tl.load(
+            x_ptr + rows64[:, None] * H + (k_ofs + offs_k)[None, :],
+            mask=row_mask[:, None],
+            other=0.0,
+        )
+        xs_tile = tl.load(
+            x_sf_ptr + rows64[:, None] * k_blocks + kb[None, :],
+            mask=row_mask[:, None],
+            other=0,
+        )
+        ws_tile = tl.load(
+            w_sf_ptr + n_idx[:, None] * k_blocks + kb[None, :],
+            mask=n_valid[:, None],
+            other=0,
+        )
+        slot = b_seq % STAGES
+        with ext.scope(core_mode="cube", disable_auto_sync=True):
+            _fused_intra_wait("PIPE_MTE1", BFULL_BASE + slot)
+        sbuf = bl.subview(b_l1, [slot, 0, 0], [1, BN2, BK], [1, 1, 1])
+        bt = tl.reshape(bl.to_tensor(sbuf), (BN2, BK))
+        ext.compile_hint(x_tile, "dot_pad_only_k")
+        acc = tl.dot_scaled(
+            x_tile, xs_tile, "e4m3",
+            tl.trans(bt), ws_tile, "e4m3", acc=acc,
+        )
+        with ext.scope(core_mode="cube", disable_auto_sync=True):
+            _fused_intra_set("PIPE_MTE1", BEMPTY_BASE + slot)
+        b_seq += 1
+    return acc, b_seq
+
+
+@triton.jit
+def _fused_routed_w4_prologue(
+    w1_data,
+    w2_data,
+    group_offsets,
+    task_table,
+    pipe_flags,
+    H,
+    I_R,
+    epoch,
+    pid,
+    GRID: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    TILE_BK_G1: tl.constexpr,
+    TILE_BK_G2: tl.constexpr,
+    L: tl.constexpr,
+    STRIDE: tl.constexpr,
+    META_SLOT: tl.constexpr,
+    MAX_MBLOCKS: tl.constexpr,
+    b_l1,
+    BEMPTY_BASE: tl.constexpr,
+    BFULL_BASE: tl.constexpr,
+):
+    """AIV0-only native W4 dequant prologue (AscendC RunCubeAndPrologue)."""
+    with ext.scope(core_mode="vector", disable_auto_sync=True):
+        BM1: tl.constexpr = 128
+        BN1: tl.constexpr = TILE_BN
+        BM2: tl.constexpr = 128
+        BN2: tl.constexpr = 256
+        STAGES: tl.constexpr = 4
+        G1_LOGICAL_N: tl.constexpr = TILE_BN
+        G2_LOGICAL_N: tl.constexpr = 256
+        G1_NSUB: tl.constexpr = 1
+        G2_NSUB: tl.constexpr = G2_LOGICAL_N // BN2
+        # Mirror the AIC schedule's group/tile loops exactly so every produced B
+        # stage matches the Cube wait/dot order.
+        chain = tl.full((), 0, tl.int32)
+        tok_meta = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
+        chain = dl.consume_token(chain, tok_meta)
+        group_offsets = dl.consume_token(group_offsets, chain)
+        task_table = dl.consume_token(task_table, chain)
+        task_expert = task_table
+        task_rows = task_table + 2 * MAX_MBLOCKS
+        num_groups = tl.load(group_offsets + L).to(tl.int32)
+        n_tiles_g1 = tl.cdiv(I_R, G1_LOGICAL_N).to(tl.int32)
+        n_tiles_g2 = tl.cdiv(H, G2_LOGICAL_N).to(tl.int32)
+        total_steps = 2 * num_groups
+        w1_u8 = w1_data.to(tl.pointer_type(tl.uint8))
+        w2_u8 = w2_data.to(tl.pointer_type(tl.uint8))
+        b_seq = tl.full((), 0, tl.int32)
+        two_i_r = 2 * I_R
+        for step in range(0, total_steps):
+            is_g1 = (step < total_steps - 1) & ((step == 0) | ((step & 1) == 1))
+            gidx = tl.where(
+                is_g1,
+                tl.where(step == 0, 0, (step + 1) // 2),
+                tl.where(step == total_steps - 1, num_groups - 1, step // 2 - 1),
+            ).to(tl.int32)
+            gidx64 = gidx.to(tl.int64)
+            g = tl.load(task_expert + gidx64).to(tl.int32)
+            rows = tl.load(task_rows + gidx64).to(tl.int32)
+            g64 = g.to(tl.int64)
+            if is_g1:
+                tile_begin = gidx64 * n_tiles_g1
+                base_mod = (tile_begin + gidx64) % GRID
+                residue = tl.full((), GRID - 1, tl.int64) - pid.to(tl.int64)
+                first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
+                if first_tile < n_tiles_g1:
+                    n_sub_m = tl.cdiv(rows, BM1).to(tl.int32)
+                    for nt in range(first_tile, n_tiles_g1, GRID):
+                        for nsub in range(0, G1_NSUB):
+                            n_base = nt * G1_LOGICAL_N + nsub * BN1
+                            for mi in range(0, n_sub_m):
+                                for kk in range(0, H // TILE_BK_G1):
+                                    k_ofs = kk * TILE_BK_G1
+                                    slot = b_seq % STAGES
+                                    out_base = (
+                                        nt * (2 * G1_LOGICAL_N)
+                                        + nsub * (2 * BN1)
+                                    )
+                                    _fused_w4_emit_b_tile(
+                                        w1_u8, g64, k_ofs, out_base,
+                                        two_i_r, H,
+                                        b_l1, slot, 2 * BN1, TILE_BK_G1,
+                                        BEMPTY_BASE, BFULL_BASE,
+                                    )
+                                    b_seq += 1
+            else:
+                tile_begin = gidx64 * n_tiles_g2
+                base_mod = (tile_begin + gidx64) % GRID
+                residue = pid.to(tl.int64)
+                first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
+                if first_tile < n_tiles_g2:
+                    n_sub_m = tl.cdiv(rows, BM2).to(tl.int32)
+                    for nt in range(first_tile, n_tiles_g2, GRID):
+                        for nsub in range(0, G2_NSUB):
+                            n_base = nt * G2_LOGICAL_N + nsub * BN2
+                            for mi in range(0, n_sub_m):
+                                for kk in range(0, I_R // TILE_BK_G2):
+                                    k_ofs = kk * TILE_BK_G2
+                                    slot = b_seq % STAGES
+                                    _fused_w4_emit_b_tile(
+                                        w2_u8, g64, k_ofs, n_base, H, I_R,
+                                        b_l1, slot, BN2, TILE_BK_G2,
+                                        BEMPTY_BASE, BFULL_BASE,
+                                    )
+                                    b_seq += 1
+        # Consume the final four BEmpty credits returned by the AIC.
+        for i in tl.static_range(0, STAGES):
+            _fused_intra_wait("PIPE_MTE3", BEMPTY_BASE + i)
+
+
+@triton.jit
+def _fused_routed_cube_w4_schedule(
+    recv_x,
+    recv_sf,
+    w1_scale,
+    w2_scale,
+    gmm2_out,
+    act,
+    act_sf,
+    group_offsets,
+    task_table,
+    recv_counts,
+    source_offsets,
+    all_bucket_offsets,
+    pipe_flags,
+    flags,
+    max_cv,
+    epoch,
+    H,
+    I_R,
+    pid,
+    GRID: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    TILE_BK_G1: tl.constexpr,
+    TILE_BK_G2: tl.constexpr,
+    L: tl.constexpr,
+    RANK: tl.constexpr,
+    P: tl.constexpr,
+    STRIDE: tl.constexpr,
+    FLAG_DISPATCH: tl.constexpr,
+    DISP_CV_BASE: tl.constexpr,
+    LOCAL_DISPATCH_SLOT: tl.constexpr,
+    META_SLOT: tl.constexpr,
+    TABLE_SRC_READY_BASE: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    MAX_MBLOCKS: tl.constexpr,
+    G1_FULL_LOCAL: tl.constexpr,
+    G2_FULL_LOCAL: tl.constexpr,
+    BFULL_BASE: tl.constexpr,
+    BEMPTY_BASE: tl.constexpr,
+    b_l1,
+    ts_row,
+    TIMING: tl.constexpr,
+):
+    """AIC routed schedule consuming AIV0 L1-B W4 stages."""
+    BM1: tl.constexpr = 128
+    BN1: tl.constexpr = TILE_BN
+    BM2: tl.constexpr = 128
+    BN2: tl.constexpr = 256
+    STAGES: tl.constexpr = 4
+    G1_LOGICAL_N: tl.constexpr = TILE_BN
+    G2_LOGICAL_N: tl.constexpr = 256
+    G1_NSUB: tl.constexpr = 1
+    G2_NSUB: tl.constexpr = G2_LOGICAL_N // BN2
+    KG2: tl.constexpr = TILE_BK_G2 // 32
+
+    if TIMING:
+        _fused_cube_phase_stamp(ts_row, 21)
+    chain4 = tl.full((), 0, tl.int32)
+    token4_local = _wait_epoch(
+        pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE, epoch
+    )
+    chain4 = dl.consume_token(chain4, token4_local)
+    tok_meta4 = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
+    chain4 = dl.consume_token(chain4, tok_meta4)
+    for src_tbl in range(P):
+        tok_tbl = _wait_epoch(
+            pipe_flags + (TABLE_SRC_READY_BASE + src_tbl) * STRIDE,
+            epoch,
+        )
+        chain4 = dl.consume_token(chain4, tok_tbl)
+    recv_counts = dl.consume_token(recv_counts, chain4)
+    source_offsets = dl.consume_token(source_offsets, chain4)
+    all_bucket_offsets = dl.consume_token(all_bucket_offsets, chain4)
+    group_offsets = dl.consume_token(group_offsets, chain4)
+    task_table = dl.consume_token(task_table, chain4)
+    recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
+    E_TOT: tl.constexpr = P * L
+    # Provide the initial four BEmpty credits to the AIV0 prologue.
+    for i in tl.static_range(0, STAGES):
+        with ext.scope(core_mode="cube", disable_auto_sync=True):
+            _fused_intra_set("PIPE_MTE1", BEMPTY_BASE + i)
+    if TIMING:
+        _fused_cube_phase_stamp(ts_row, 22)
+
+    task_expert = task_table
+    task_row_start = task_table + MAX_MBLOCKS
+    task_rows = task_table + 2 * MAX_MBLOCKS
+    num_groups = tl.load(group_offsets + L).to(tl.int32)
+    n_tiles_g1 = tl.cdiv(I_R, G1_LOGICAL_N).to(tl.int32)
+    n_tiles_g2 = tl.cdiv(H, G2_LOGICAL_N).to(tl.int32)
+    k_blocks_g1 = H // 32
+    i_blocks = I_R // 32
+    total_steps = 2 * num_groups
+    b_seq = tl.full((), 0, tl.int32)
+    offs_k2 = tl.arange(0, TILE_BK_G2)
+    offs_kb2 = tl.arange(0, KG2)
+
+    for step in range(0, total_steps):
+        is_g1 = (step < total_steps - 1) & ((step == 0) | ((step & 1) == 1))
+        gidx = tl.where(
+            is_g1,
+            tl.where(step == 0, 0, (step + 1) // 2),
+            tl.where(step == total_steps - 1, num_groups - 1, step // 2 - 1),
+        ).to(tl.int32)
+        gidx64 = gidx.to(tl.int64)
+        g = tl.load(task_expert + gidx64).to(tl.int32)
+        row_start = tl.load(task_row_start + gidx64)
+        rows = tl.load(task_rows + gidx64).to(tl.int32)
+        g64 = g.to(tl.int64)
+
+        if is_g1:
+            tile_begin = gidx64 * n_tiles_g1
+            base_mod = (tile_begin + gidx64) % GRID
+            residue = tl.full((), GRID - 1, tl.int64) - pid.to(tl.int64)
+            first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
+            if first_tile < n_tiles_g1:
+                grp_chain = chain4
+                row_end = row_start + rows.to(tl.int64)
+                for src_i in range(P):
+                    if src_i != RANK:
+                        src_start = tl.load(source_offsets + g * P + src_i)
+                        src_count = tl.load(recv_counts + src_i * L + g)
+                        seg_lo = tl.maximum(row_start, src_start)
+                        seg_hi = tl.minimum(row_end, src_start + src_count)
+                        if seg_hi > seg_lo:
+                            peer_base_cv = tl.load(
+                                all_bucket_offsets + src_i * E_TOT + RANK * L
+                            )
+                            bucket_cv_base = tl.load(
+                                all_bucket_offsets
+                                + src_i * E_TOT + RANK * L + g
+                            )
+                            end_rel = (
+                                bucket_cv_base - peer_base_cv
+                                + (seg_hi - src_start)
+                            )
+                            need_cv = ((end_rel - 1) // 256).to(tl.int32)
+                            tok_disp = _wait_epoch(
+                                flags
+                                + (DISP_CV_BASE + src_i * max_cv + need_cv) * STRIDE,
+                                epoch,
+                            )
+                            grp_chain = dl.consume_token(grp_chain, tok_disp)
+                g_xp_u8 = dl.consume_token(recv_x_u8, grp_chain)
+                g_xp = g_xp_u8.to(tl.pointer_type(tl.float8e4nv))
+                g_sxp = dl.consume_token(recv_sf, grp_chain)
+                two_i_r = 2 * I_R
+                ws_g = w1_scale + g64 * two_i_r * k_blocks_g1
+                n_sub_m = tl.cdiv(rows, BM1).to(tl.int32)
+                for nt in range(first_tile, n_tiles_g1, GRID):
+                    for nsub in range(0, G1_NSUB):
+                        n_base = nt * G1_LOGICAL_N + nsub * BN1
+                        out_base = nt * (2 * G1_LOGICAL_N) + nsub * (2 * BN1)
+                        out_cols = out_base + tl.arange(0, 2 * BN1)
+                        for mi in range(0, n_sub_m):
+                            offs_m = row_start + mi * BM1 + tl.arange(0, BM1)
+                            rows64 = offs_m.to(tl.int64)
+                            m_mask = offs_m < (row_start + rows.to(tl.int64))
+                            acc_gu, b_seq = _fused_gated_gmm1_accumulate_w4(
+                                g_xp, g_sxp, ws_g,
+                                offs_m, m_mask, out_base,
+                                I_R, H, k_blocks_g1,
+                                BM1, BN1, TILE_BK_G1,
+                                b_l1, b_seq, BFULL_BASE, BEMPTY_BASE,
+                            )
+                            tl.store(
+                                gmm2_out
+                                + rows64[:, None] * ROW_STRIDE
+                                + out_cols[None, :],
+                                acc_gu.to(gmm2_out.dtype.element_ty),
+                                mask=m_mask[:, None]
+                                & (out_cols[None, :] < 2 * I_R),
+                            )
+                # Hand the completed GMM1 group to AIV1 activation.
+                with ext.scope(core_mode="cube", disable_auto_sync=True):
+                    _fused_intra_set(
+                        "PIPE_FIX",
+                        tl.full((), 16 + G1_FULL_LOCAL, tl.int64),
+                    )
+        else:
+            tile_begin = gidx64 * n_tiles_g2
+            base_mod = (tile_begin + gidx64) % GRID
+            residue = pid.to(tl.int64)
+            first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
+            if first_tile < n_tiles_g2:
+                sh.signal_wait_until(
+                    pipe_flags + gidx * STRIDE,
+                    sh.ACLSHMEM_CMP_EQ,
+                    n_tiles_g1,
+                )
+                ws_g = w2_scale + g64 * H * i_blocks
+                n_sub_m = tl.cdiv(rows, BM2).to(tl.int32)
+                for nt in range(first_tile, n_tiles_g2, GRID):
+                    for nsub in range(0, G2_NSUB):
+                        n_base = nt * G2_LOGICAL_N + nsub * BN2
+                        offs_n = n_base + tl.arange(0, BN2)
+                        n_mask = offs_n < H
+                        for mi in range(0, n_sub_m):
+                            offs_m = row_start + mi * BM2 + tl.arange(0, BM2)
+                            rows64 = offs_m.to(tl.int64)
+                            m_mask = offs_m < (row_start + rows.to(tl.int64))
+                            acc = tl.zeros((BM2, BN2), dtype=tl.float32)
+                            for kk in range(0, I_R // TILE_BK_G2):
+                                k_ofs = kk * TILE_BK_G2
+                                kb = kk * KG2 + offs_kb2
+                                a_tile = tl.load(
+                                    act
+                                    + rows64[:, None] * I_R
+                                    + (k_ofs + offs_k2)[None, :],
+                                    mask=m_mask[:, None],
+                                    other=0.0,
+                                )
+                                asf_tile = tl.load(
+                                    act_sf
+                                    + rows64[:, None] * i_blocks
+                                    + kb[None, :],
+                                    mask=m_mask[:, None],
+                                    other=0,
+                                )
+                                ws_tile = tl.load(
+                                    ws_g
+                                    + offs_n[:, None] * i_blocks
+                                    + kb[None, :],
+                                    mask=n_mask[:, None],
+                                    other=0,
+                                )
+                                slot = b_seq % STAGES
+                                ext.compile_hint(a_tile, "dot_pad_only_k")
+                                with ext.scope(core_mode="cube", disable_auto_sync=True):
+                                    _fused_intra_wait("PIPE_MTE1", BFULL_BASE + slot)
+                                sbuf = bl.subview(
+                                    b_l1, [slot, 0, 0],
+                                    [1, BN2, TILE_BK_G2], [1, 1, 1],
+                                )
+                                bt = tl.reshape(
+                                    bl.to_tensor(sbuf), (BN2, TILE_BK_G2)
+                                )
+                                acc = tl.dot_scaled(
+                                    a_tile, asf_tile, "e4m3",
+                                    tl.trans(bt), ws_tile, "e4m3", acc=acc,
+                                )
+                                with ext.scope(core_mode="cube", disable_auto_sync=True):
+                                    _fused_intra_set("PIPE_MTE1", BEMPTY_BASE + slot)
+                                b_seq += 1
+                            tl.store(
+                                gmm2_out
+                                + rows64[:, None] * ROW_STRIDE
+                                + offs_n[None, :],
+                                acc.to(gmm2_out.dtype.element_ty),
+                                mask=m_mask[:, None] & n_mask[None, :],
+                            )
+                # Hand the completed GMM2 group to AIV1 completion counter.
+                with ext.scope(core_mode="cube", disable_auto_sync=True):
+                    _fused_intra_set(
+                        "PIPE_FIX",
+                        tl.full((), 16 + G2_FULL_LOCAL, tl.int64),
+                    )
+
+
+@triton.jit
+def _fused_routed_w4_activation(
+    gmm2_out,
+    act_fp8,
+    act_sf,
+    recv_w,
+    group_offsets,
+    task_table,
+    pipe_flags,
+    flags,
+    limit,
+    I_R,
+    H,
+    epoch,
+    pid,
+    GRID: tl.constexpr,
+    TILE_BN: tl.constexpr,
+    L: tl.constexpr,
+    TOPK_WEIGHTS_TYPE: tl.constexpr,
+    RANK: tl.constexpr,
+    P: tl.constexpr,
+    STRIDE: tl.constexpr,
+    FLAG_DISPATCH: tl.constexpr,
+    LOCAL_DISPATCH_SLOT: tl.constexpr,
+    META_SLOT: tl.constexpr,
+    G2_BASE: tl.constexpr,
+    MAX_MBLOCKS: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    G1_FULL_LOCAL: tl.constexpr,
+    G2_FULL_LOCAL: tl.constexpr,
+):
+    """AIV1-only routed activation and GMM2 completion counter publication."""
+    with ext.scope(core_mode="vector", disable_auto_sync=True):
+        BM1: tl.constexpr = 128
+        BN1: tl.constexpr = TILE_BN
+        UB_VEC_ROWS: tl.constexpr = 32
+        NG1: tl.constexpr = BN1 // 32
+        G1_LOGICAL_N: tl.constexpr = TILE_BN
+        G2_LOGICAL_N: tl.constexpr = 256
+        G1_NSUB: tl.constexpr = 1
+        chain5 = tl.full((), 0, tl.int32)
+        token5_meta = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
+        chain5 = dl.consume_token(chain5, token5_meta)
+        group_offsets = dl.consume_token(group_offsets, chain5)
+        task_table = dl.consume_token(task_table, chain5)
+        task_expert = task_table
+        task_row_start = task_table + MAX_MBLOCKS
+        task_rows = task_table + 2 * MAX_MBLOCKS
+        num_groups = tl.load(group_offsets + L).to(tl.int32)
+        n_tiles_g1 = tl.cdiv(I_R, G1_LOGICAL_N).to(tl.int32)
+        n_tiles_g2 = tl.cdiv(H, G2_LOGICAL_N).to(tl.int32)
+        i_blocks_r = I_R // 32
+        total_steps = 2 * num_groups
+        offs_gp_g1 = tl.arange(0, NG1)
+        if TOPK_WEIGHTS_TYPE == 1:
+            token5_local = _wait_epoch(
+                pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE, epoch
+            )
+            chain5 = dl.consume_token(chain5, token5_local)
+            for peer in range(P):
+                if peer != RANK:
+                    token5 = _wait_epoch(
+                        flags + (FLAG_DISPATCH + peer) * STRIDE, epoch
+                    )
+                    chain5 = dl.consume_token(chain5, token5)
+            rw5 = dl.consume_token(recv_w, chain5)
+        else:
+            rw5 = recv_w
+
+        for step in range(0, total_steps):
+            is_g1 = (step < total_steps - 1) & ((step == 0) | ((step & 1) == 1))
+            gidx = tl.where(
+                is_g1,
+                tl.where(step == 0, 0, (step + 1) // 2),
+                tl.where(step == total_steps - 1, num_groups - 1, step // 2 - 1),
+            ).to(tl.int32)
+            gidx64 = gidx.to(tl.int64)
+            if is_g1:
+                row_start = tl.load(task_row_start + gidx64)
+                rows = tl.load(task_rows + gidx64).to(tl.int32)
+                tile_begin = gidx64 * n_tiles_g1
+                base_mod = (tile_begin + gidx64) % GRID
+                residue = tl.full((), GRID - 1, tl.int64) - pid.to(tl.int64)
+                first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
+                if first_tile < n_tiles_g1:
+                    _fused_intra_wait("PIPE_S", G1_FULL_LOCAL)
+                    n_sub_m = tl.cdiv(rows, BM1).to(tl.int32)
+                    for nt in range(first_tile, n_tiles_g1, GRID):
+                        for nsub in range(0, G1_NSUB):
+                            n_base = nt * G1_LOGICAL_N + nsub * BN1
+                            offs_n = n_base + tl.arange(0, BN1)
+                            n_mask = offs_n < I_R
+                            gm_base = nt * (2 * G1_LOGICAL_N) + nsub * (2 * BN1)
+                            gm_gate = gm_base + tl.arange(0, BN1)
+                            gm_up = gm_gate + BN1
+                            for mi in range(0, n_sub_m):
+                                row_base = row_start + mi * BM1
+                                for row_chunk in tl.static_range(0, BM1, UB_VEC_ROWS):
+                                    rows_idx = (
+                                        row_base + row_chunk
+                                        + tl.arange(0, UB_VEC_ROWS)
+                                    )
+                                    rmask = rows_idx < (row_start + rows.to(tl.int64))
+                                    rows64 = rows_idx.to(tl.int64)
+                                    gate = tl.load(
+                                        gmm2_out
+                                        + rows64[:, None] * ROW_STRIDE
+                                        + gm_gate[None, :],
+                                        mask=rmask[:, None] & n_mask[None, :],
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    up = tl.load(
+                                        gmm2_out
+                                        + rows64[:, None] * ROW_STRIDE
+                                        + gm_up[None, :],
+                                        mask=rmask[:, None] & n_mask[None, :],
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    s = _clamped_swiglu(gate, up, limit)
+                                    if TOPK_WEIGHTS_TYPE == 1:
+                                        route = tl.load(
+                                            rw5 + rows64, mask=rmask, other=0.0
+                                        ).to(tl.float32)
+                                        s = s * route[:, None]
+                                    s = tl.where(n_mask[None, :], s, 0.0)
+                                    s = s.to(tl.bfloat16).to(tl.float32)
+                                    q, sf = _mxfp8_quantize_rows(
+                                        s, UB_VEC_ROWS, BN1
+                                    )
+                                    tl.store(
+                                        act_fp8
+                                        + rows64[:, None] * I_R
+                                        + offs_n[None, :],
+                                        q.to(act_fp8.dtype.element_ty),
+                                        mask=rmask[:, None] & n_mask[None, :],
+                                    )
+                                    gcols = (n_base // 32) + offs_gp_g1
+                                    tl.store(
+                                        act_sf
+                                        + rows64[:, None] * i_blocks_r
+                                        + gcols[None, :],
+                                        sf,
+                                        mask=rmask[:, None]
+                                        & (gcols[None, :] < i_blocks_r),
+                                    )
+                        # All source rows for this N tile are quantized.
+                        _fused_pipe_barrier_mte3()
+                        _fused_gm_atomic_add_one(pipe_flags + gidx * STRIDE)
+            else:
+                tile_begin = gidx64 * n_tiles_g2
+                base_mod = (tile_begin + gidx64) % GRID
+                residue = pid.to(tl.int64)
+                first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
+                if first_tile < n_tiles_g2:
+                    _fused_intra_wait("PIPE_S", G2_FULL_LOCAL)
+                    for nt in range(first_tile, n_tiles_g2, GRID):
+                        _fused_gm_atomic_add_one(
+                            pipe_flags + (G2_BASE + gidx) * STRIDE
                         )
 
 
@@ -2612,6 +3411,7 @@ def _fused_megamoe_kernel(
     RELAY_SLOTS: tl.constexpr,
     TS_SLOTS: tl.constexpr,
     TIMING: tl.constexpr,
+    ROUTED_W4_PACKED: tl.constexpr,
 ):
     pid = tl.program_id(0)
     ts_cube_row = ts_ptr + (pid * 3) * TS_SLOTS
@@ -2858,43 +3658,100 @@ def _fused_megamoe_kernel(
                 _fused_vec_stamp(ts_ptr, pid, 18, TS_SLOTS)
 
     # P6/P7 unified routed compute: AIC runs the interleaved GMM1/GMM2
-    # M256-group task stream while paired AIVs consume FIX output and relay
-    # GMM2 completion in the same task order.
-    with ext.scope(core_mode="cube", disable_auto_sync=True):
-        if TIMING:
-            _fused_cube_stamp(ts_ptr, pid, 23, TS_SLOTS)
-        _fused_routed_cube_schedule(
-            recv_x, recv_sf, w1_data, w1_scale, w2_data, w2_scale,
-            routed_out, act_fp8, act_sf,
-            mblock_offsets, scratch,
-            recv_counts, source_offsets, all_bucket_offsets,
-            pipe_flags, flags, max_cv_cur,
-            epoch, H, I_R, pid,
-            GRID, TILE_BN, TILE_BK_G1, TILE_BK_G2, L, RANK, P, STRIDE,
-            FLAG_DISPATCH, DISP_CV_BASE, LOCAL_DISPATCH_SLOT,
-            META_SLOT, TABLE_SRC_READY_BASE,
-            UB_READY_EVENT, UB_FREE_EVENT, G2_EVENT, ROUTED_STRIDE,
-            MAX_MBLOCKS,
-            ub_gate0, ub_up0, ub_gate1, ub_up1,
-            ts_cube_row, TIMING,
+    # M256-group task stream.  For native packed W4 the paired AIV0 runs the
+    # Weight4BitnZ dequant prologue into L1 B stages while AIV1 consumes the
+    # GMM1 GM output and publishes activation/GMM2 completion counters.
+    if ROUTED_W4_PACKED:
+        W4_BEMPTY_BASE: tl.constexpr = 0
+        W4_BFULL_BASE: tl.constexpr = 4
+        W4_G1_FULL_LOCAL: tl.constexpr = 8
+        W4_G2_FULL_LOCAL: tl.constexpr = 13
+        b_l1_w4 = bl.alloc(
+            tl.float8e4nv, [4, 256, TILE_BK_G1],
+            ext.ascend_address_space.L1,
         )
-        if TIMING:
-            _fused_cube_stamp(ts_ptr, pid, 24, TS_SLOTS)
-    with ext.scope(core_mode="vector"):
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 25, TS_SLOTS)
-        _fused_routed_vector_schedule(
-            act_fp8, act_sf, recv_w, mblock_offsets, scratch,
-            pipe_flags, flags, limit, I_R, H, epoch, pid,
-            GRID, TILE_BN, L, TOPK_WEIGHTS_TYPE, RANK, P, STRIDE,
-            FLAG_DISPATCH, LOCAL_DISPATCH_SLOT, META_SLOT,
-            ROUTED_RELAY_BASE, RELAY_SLOTS,
-            UB_READY_EVENT, UB_FREE_EVENT, G2_EVENT,
-            G2_BASE, MAX_MBLOCKS,
-            ub_gate0, ub_up0, ub_gate1, ub_up1,
-        )
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 26, TS_SLOTS)
+        with ext.scope(core_mode="cube", disable_auto_sync=True):
+            if TIMING:
+                _fused_cube_stamp(ts_ptr, pid, 23, TS_SLOTS)
+            _fused_routed_cube_w4_schedule(
+                recv_x, recv_sf, w1_scale, w2_scale,
+                routed_out, act_fp8, act_sf,
+                mblock_offsets, scratch,
+                recv_counts, source_offsets, all_bucket_offsets,
+                pipe_flags, flags, max_cv_cur,
+                epoch, H, I_R, pid,
+                GRID, TILE_BN, TILE_BK_G1, TILE_BK_G2, L, RANK, P, STRIDE,
+                FLAG_DISPATCH, DISP_CV_BASE, LOCAL_DISPATCH_SLOT,
+                META_SLOT, TABLE_SRC_READY_BASE, ROUTED_STRIDE,
+                MAX_MBLOCKS,
+                W4_G1_FULL_LOCAL, W4_G2_FULL_LOCAL,
+                W4_BFULL_BASE, W4_BEMPTY_BASE,
+                b_l1_w4,
+                ts_cube_row, TIMING,
+            )
+            if TIMING:
+                _fused_cube_stamp(ts_ptr, pid, 24, TS_SLOTS)
+        with ext.scope(core_mode="vector"):
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 25, TS_SLOTS)
+            if ext.sub_vec_id() == 0:
+                _fused_routed_w4_prologue(
+                    w1_data, w2_data,
+                    mblock_offsets, scratch, pipe_flags,
+                    H, I_R, epoch, pid,
+                    GRID, TILE_BN, TILE_BK_G1, TILE_BK_G2,
+                    L, STRIDE, META_SLOT, MAX_MBLOCKS,
+                    b_l1_w4,
+                    W4_BEMPTY_BASE, W4_BFULL_BASE,
+                )
+            else:
+                _fused_routed_w4_activation(
+                    routed_out, act_fp8, act_sf, recv_w,
+                    mblock_offsets, scratch, pipe_flags, flags,
+                    limit, I_R, H, epoch, pid,
+                    GRID, TILE_BN, L, TOPK_WEIGHTS_TYPE, RANK, P, STRIDE,
+                    FLAG_DISPATCH, LOCAL_DISPATCH_SLOT, META_SLOT,
+                    G2_BASE, MAX_MBLOCKS, ROUTED_STRIDE,
+                    W4_G1_FULL_LOCAL, W4_G2_FULL_LOCAL,
+                )
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 26, TS_SLOTS)
+    else:
+        with ext.scope(core_mode="cube", disable_auto_sync=True):
+            if TIMING:
+                _fused_cube_stamp(ts_ptr, pid, 23, TS_SLOTS)
+            _fused_routed_cube_schedule(
+                recv_x, recv_sf, w1_data, w1_scale, w2_data, w2_scale,
+                routed_out, act_fp8, act_sf,
+                mblock_offsets, scratch,
+                recv_counts, source_offsets, all_bucket_offsets,
+                pipe_flags, flags, max_cv_cur,
+                epoch, H, I_R, pid,
+                GRID, TILE_BN, TILE_BK_G1, TILE_BK_G2, L, RANK, P, STRIDE,
+                FLAG_DISPATCH, DISP_CV_BASE, LOCAL_DISPATCH_SLOT,
+                META_SLOT, TABLE_SRC_READY_BASE,
+                UB_READY_EVENT, UB_FREE_EVENT, G2_EVENT, ROUTED_STRIDE,
+                MAX_MBLOCKS,
+                ub_gate0, ub_up0, ub_gate1, ub_up1,
+                ts_cube_row, TIMING,
+            )
+            if TIMING:
+                _fused_cube_stamp(ts_ptr, pid, 24, TS_SLOTS)
+        with ext.scope(core_mode="vector"):
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 25, TS_SLOTS)
+            _fused_routed_vector_schedule(
+                act_fp8, act_sf, recv_w, mblock_offsets, scratch,
+                pipe_flags, flags, limit, I_R, H, epoch, pid,
+                GRID, TILE_BN, L, TOPK_WEIGHTS_TYPE, RANK, P, STRIDE,
+                FLAG_DISPATCH, LOCAL_DISPATCH_SLOT, META_SLOT,
+                ROUTED_RELAY_BASE, RELAY_SLOTS,
+                UB_READY_EVENT, UB_FREE_EVENT, G2_EVENT,
+                G2_BASE, MAX_MBLOCKS,
+                ub_gate0, ub_up0, ub_gate1, ub_up1,
+            )
+            if TIMING:
+                _fused_vec_stamp(ts_ptr, pid, 26, TS_SLOTS)
 
     # P8 vector role work: AIV0 relays SharedGmm2 completion; AIV1 streams
     # CombineSend back to each source rank.
@@ -3031,14 +3888,26 @@ class FusedMegaMoEPlan:
         buffer.check_geometry(cfg)
         if weights is None or not getattr(weights, "has_routed", False):
             raise ValueError("FusedMegaMoEPlan requires prepared routed weights")
+        weights.validate()
         if int(weights.num_routed) != int(cfg.L):
             raise ValueError("configuration L differs from prepared routed weights")
-        if int(weights.w1_data.shape[1]) != int(cfg.H):
+        routed_w1_shape, routed_w2_shape = weights.projection_shapes(shared=False)
+        if routed_w1_shape[1] != int(cfg.H) or routed_w2_shape[2] != int(cfg.H):
             raise ValueError("configuration H differs from prepared routed weights")
-        if int(weights.w2_data.shape[2]) != int(cfg.H):
-            raise ValueError("configuration H differs from prepared routed weights")
-        if int(weights.w1_data.shape[2]) // 2 != int(cfg.I):
+        if routed_w1_shape[2] // 2 != int(cfg.I):
             raise ValueError("configuration I differs from prepared routed weights")
+        self._routed_w4_packed = weights.routed_format == "fp4_packed"
+        if self._routed_w4_packed:
+            # Native packed W4 consumes the packed Weight4BitnZ routed tensors
+            # through the AIV0 prologue; shared GMM remains W8A8 in this
+            # single-kernel contract.
+            if weights.shared_format == "fp4_packed":
+                raise NotImplementedError(
+                    "native fp4_packed shared weights are not supported by the "
+                    "fused Triton kernel; use shared_format='fp8'"
+                )
+            if int(cfg.I) % 128 or int(cfg.H) % 64:
+                raise ValueError("native packed W4 requires H%64==0 and I%128==0")
         if int(cfg.S) > 0:
             if not getattr(weights, "has_shared", False):
                 raise ValueError("configuration S>0 requires prepared shared weights")
@@ -3121,20 +3990,40 @@ class FusedMegaMoEPlan:
         # Larger BK reduces per-call dot_scaled scalar overhead but must divide
         # the actual K axis of each GEMM.  GMM1 K=H, GMM2 K=I, shared GMM2 K=pad(I_s).
         large = hidden * inter >= 1048576
-        if large and hidden % 512 == 0:
-            self._tile_bk_g1 = 512
-        elif hidden % 256 == 0 and hidden * inter >= 1048576:
-            self._tile_bk_g1 = 256
-        elif hidden % 128 == 0:
-            self._tile_bk_g1 = 128
+        if self._routed_w4_packed:
+            # One shared L1 B ring (4 x 64 KiB max) serves both G1 (fused
+            # gate/up N256) and G2 (N256), following AscendC A8W4's
+            # B-deep 512 KiB L1 map.  Use a common K tile <=256 so every
+            # stage is at most 64 KiB.
+            if hidden % 256 == 0 and inter % 256 == 0:
+                w4_bk = 256
+            elif hidden % 128 == 0 and inter % 128 == 0:
+                w4_bk = 128
+            elif hidden % 64 == 0 and inter % 64 == 0:
+                w4_bk = 64
+            else:
+                raise ValueError(
+                    "native packed W4 requires a common K tile dividing "
+                    f"H={hidden} and I={inter} by 64/128/256"
+                )
+            self._tile_bk_g1 = w4_bk
+            self._tile_bk_g2 = w4_bk
+            large = False
         else:
-            self._tile_bk_g1 = 64
-        if large and inter % 256 == 0:
-            self._tile_bk_g2 = 256
-        elif inter % 128 == 0:
-            self._tile_bk_g2 = 128
-        else:
-            self._tile_bk_g2 = 64
+            if large and hidden % 512 == 0:
+                self._tile_bk_g1 = 512
+            elif hidden % 256 == 0 and hidden * inter >= 1048576:
+                self._tile_bk_g1 = 256
+            elif hidden % 128 == 0:
+                self._tile_bk_g1 = 128
+            else:
+                self._tile_bk_g1 = 64
+            if large and inter % 256 == 0:
+                self._tile_bk_g2 = 256
+            elif inter % 128 == 0:
+                self._tile_bk_g2 = 128
+            else:
+                self._tile_bk_g2 = 64
         if large and inter_s_pad % 256 == 0:
             self._tile_bk_s2 = 256
         elif inter_s_pad % 128 == 0:
@@ -3479,6 +4368,7 @@ class FusedMegaMoEPlan:
             RELAY_SLOTS=int(PIPE_RELAY_SLOTS),
             TS_SLOTS=int(TRITON_TIMING_ROW_STRIDE),
             TIMING=timing,
+            ROUTED_W4_PACKED=self._routed_w4_packed,
             enable_mixed_cv=True,
             compile_mode="simd",
             disable_auto_inject_block_sync=True,
