@@ -25,6 +25,7 @@ import triton.language as tl
 
 from .config import (
     ACLSHMEM_MAX_LOCAL_SIZE,
+    COMM_CV_ROWS,
     MAX_SHARED_EXPERTS,
     PIPE_EXTRA_SLOTS,
     PIPE_RELAY_SLOTS,
@@ -107,8 +108,20 @@ class TritonSymmBuffer:
         self.max_recv_rows = self.world_size * self.batch_capacity * min(self.topk, self.local_experts)
         self.recv_sf_cols = self.sf_cols
 
-        # Signal tensor: one 64-byte slot per (stage, peer).
-        self.num_flag_slots = NUM_STAGES * self.world_size
+        # Signal tensor layout (64-byte slots):
+        #   [0, 3P)                    stage epoch flags (metadata/dispatch/combine)
+        #   [3P, 4P)                   phase0 start slots, indexed by source rank
+        #   [4P, 5P)                   phase1 finished slots, indexed by expert rank
+        #   [5P]                       persistent device epoch generation
+        #   [5P+1, 5P+1+P*max_cv)      per-peer per-CV Dispatch ready
+        #   [.., ..+P*max_cv)          per-peer per-CV Combine ready
+        self.max_comm_cvs = (self.batch_capacity * self.topk + COMM_CV_ROWS - 1) // COMM_CV_ROWS
+        self.num_flag_slots = (
+            NUM_STAGES * self.world_size
+            + 2 * self.world_size
+            + 1
+            + 2 * self.world_size * self.max_comm_cvs
+        )
         flag_elements = self.num_flag_slots * SIGNAL_STRIDE
         flag_dtype = torch.int32
         self.max_mblocks = (self.max_recv_rows + 63) // 64 + self.local_experts
