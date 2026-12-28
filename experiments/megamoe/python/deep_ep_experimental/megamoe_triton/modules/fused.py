@@ -53,6 +53,8 @@ same single-kernel contract while improving both structure and pipeline:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import triton
 import triton.extension.buffer.language as bl
 import triton.language as tl
@@ -78,6 +80,189 @@ from .metadata import MetadataModule
 
 
 _UNSET = object()
+
+
+@dataclass(frozen=True)
+class FusedWorkerConfig:
+    """Per-module vector worker layout for the fused MegaMoE kernel.
+
+    The fused kernel has two kinds of phases:
+
+    * worker-set phases whose work partition is expressed by a contiguous
+      worker id and total worker count (route tables, scatter, Pack, parallel
+      self-Combine copy, Finalize);
+    * structurally paired phases whose core count is fixed by the kernel
+      protocol (Reset/Quant/Histogram use all vector workers; SharedGmm1 /
+      SharedActivation / Routed GMM1 use paired AIV0+AIV1 FIX mailboxes;
+      Dispatch/Combine remote owners need one block per peer; SharedGmm2
+      completion uses the paired AIV0 relay).
+
+    This config makes the first group selectable without changing the public
+    plan API or any runtime tensor ABI.  Selectors are specified over physical
+    block ids ``[0, grid)`` and sub-core index (AIV0/AIV1).  The resolved
+    worker ids are contiguous, so each module can use ``worker_id`` with
+    ``worker_count`` in its existing stride loops.
+
+    Defaults preserve the M10 layout exactly.  ``report_aligned`` provides the
+    closest layout expressible without changing the paired-mailbox phases;
+    modules whose report role cannot be selected by worker count alone are
+    called out in its docstring.
+    """
+
+    # Scatter workers (route compaction and scatter/route_pos/bucket_routes).
+    scatter_include_aiv0: bool = True
+    scatter_include_aiv1: bool = True
+    scatter_aiv0_block_start: int = 0
+    scatter_aiv1_block_start: int = 0
+
+    # Pack workers.  ``None`` for pack_aiv1_block_start means ``min(P, grid)``
+    # which excludes all AIV1 Dispatch/Combine owner blocks, matching M10.
+    pack_include_aiv0: bool = True
+    pack_include_aiv1: bool = True
+    pack_aiv0_block_start: int = 0
+    pack_aiv1_block_start: int | None = None
+
+    # Route-table builder workers.  The current table builder has 2*P tasks,
+    # so the configurable range is 1..2*P (extra cores cannot help until the
+    # L-dimensional task body is split).
+    route_table_workers: int | None = None
+
+    # Parallel self-Combine copy workers among AIV1 blocks ``pid >= P``.
+    # ``None`` means ``max(grid - P, 0)`` (M10 default).  0 falls back to the
+    # serial self copy on the self Combine owner block.
+    self_copy_workers: int | None = None
+
+    # Current M10 default skips the remote Combine owner AIV1 blocks in
+    # Finalize and redistributes their token slices.  Set false to include all
+    # vector workers (report S=1 Reduce behavior).
+    finalize_skip_remote_owners: bool = True
+
+    @classmethod
+    def report_aligned(cls, *, P: int, grid: int, S: int = 0) -> "FusedWorkerConfig":
+        """Best-effort report-style worker split for the flexible modules.
+
+        * Scatter uses AIV0-only workers (report ``BuildOwnedRouteExperts``).
+        * Pack uses AIV1-only helpers.
+        * Parallel self-Combine copy uses ``min(P - 1, grid - P)`` helpers
+          (report rotates self CVs across ``P - 1`` primary owners).
+        * Finalize includes all vector workers when ``S > 0`` and keeps the
+          remote-owner skip for ``S == 0``.
+
+        Current Dispatch/Combine owner blocks are ``pid < P`` (including the
+        self block), so Pack resolves to ``grid - P`` AIV1 helpers rather than
+        the report's ``grid - (P - 1)``.  Paired FIX-mailbox phases remain on
+        all blocks/sub-cores; matching their report core counts requires the
+        architectural changes (GM shared path, helper-only activation/FIX
+        consumption, zero-AIV shared GMM2 completion) rather than a selector.
+        """
+        owner_blocks = min(int(P), int(grid))
+        return cls(
+            scatter_include_aiv0=True,
+            scatter_include_aiv1=False,
+            pack_include_aiv0=False,
+            pack_include_aiv1=True,
+            pack_aiv1_block_start=owner_blocks,
+            route_table_workers=min(2 * int(P), 2 * int(grid)),
+            self_copy_workers=min(max(int(P) - 1, 0), max(int(grid) - int(P), 0)),
+            finalize_skip_remote_owners=bool(int(S) == 0),
+        )
+
+    def resolve(self, *, P: int, grid: int) -> "ResolvedWorkerLayout":
+        p = _worker_int("P", P, 1)
+        g = _worker_int("grid", grid, 1)
+
+        def selection(prefix: str, include0: bool, include1: bool, start0, start1):
+            if not isinstance(include0, bool) or not isinstance(include1, bool):
+                raise TypeError(f"{prefix}_include_aiv0/1 must be bool")
+            s0 = _worker_int(f"{prefix}_aiv0_block_start", start0, 0, g)
+            s1 = _worker_int(f"{prefix}_aiv1_block_start", start1, 0, g)
+            n0 = (g - s0) if include0 else 0
+            n1 = (g - s1) if include1 else 0
+            if n0 + n1 <= 0:
+                raise ValueError(f"{prefix} worker selection resolves to zero workers")
+            return include0, include1, s0, s1, n0 + n1
+
+        pack_start1 = p if self.pack_aiv1_block_start is None else self.pack_aiv1_block_start
+        si0, si1, ss0, ss1, scatter_workers = selection(
+            "scatter",
+            self.scatter_include_aiv0,
+            self.scatter_include_aiv1,
+            self.scatter_aiv0_block_start,
+            self.scatter_aiv1_block_start,
+        )
+        pi0, pi1, ps0, ps1, pack_workers = selection(
+            "pack",
+            self.pack_include_aiv0,
+            self.pack_include_aiv1,
+            self.pack_aiv0_block_start,
+            pack_start1,
+        )
+
+        max_route_workers = 2 * p
+        route_workers = (
+            min(max_route_workers, 2 * g)
+            if self.route_table_workers is None
+            else self.route_table_workers
+        )
+        route_workers = _worker_int(
+            "route_table_workers", route_workers, 1, max_route_workers
+        )
+
+        max_self_copy = max(g - p, 0)
+        self_copy = (
+            max_self_copy
+            if self.self_copy_workers is None
+            else self.self_copy_workers
+        )
+        self_copy = _worker_int(
+            "self_copy_workers", self_copy, 0, max_self_copy
+        )
+        if not isinstance(self.finalize_skip_remote_owners, bool):
+            raise TypeError("finalize_skip_remote_owners must be bool")
+
+        return ResolvedWorkerLayout(
+            scatter_include_aiv0=si0,
+            scatter_include_aiv1=si1,
+            scatter_aiv0_block_start=ss0,
+            scatter_aiv1_block_start=ss1,
+            scatter_workers=scatter_workers,
+            pack_include_aiv0=pi0,
+            pack_include_aiv1=pi1,
+            pack_aiv0_block_start=ps0,
+            pack_aiv1_block_start=ps1,
+            pack_workers=pack_workers,
+            route_table_workers=route_workers,
+            self_copy_workers=self_copy,
+            finalize_skip_remote_owners=self.finalize_skip_remote_owners,
+        )
+
+
+@dataclass(frozen=True)
+class ResolvedWorkerLayout:
+    """Validated worker counts/selectors passed to the fused kernel."""
+
+    scatter_include_aiv0: bool
+    scatter_include_aiv1: bool
+    scatter_aiv0_block_start: int
+    scatter_aiv1_block_start: int
+    scatter_workers: int
+    pack_include_aiv0: bool
+    pack_include_aiv1: bool
+    pack_aiv0_block_start: int
+    pack_aiv1_block_start: int
+    pack_workers: int
+    route_table_workers: int
+    self_copy_workers: int
+    finalize_skip_remote_owners: bool
+
+
+def _worker_int(name: str, value, minimum: int, maximum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer")
+    if value < minimum or (maximum is not None and value > maximum):
+        bounds = f">= {minimum}" if maximum is None else f"in [{minimum}, {maximum}]"
+        raise ValueError(f"{name} must be {bounds}, got {value}")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +582,45 @@ def _scan_any(x):
 
 
 @triton.jit
+def _worker_index(
+    block,
+    sub,
+    GRID: tl.constexpr,
+    INCLUDE_AIV0: tl.constexpr,
+    INCLUDE_AIV1: tl.constexpr,
+    AIV0_START: tl.constexpr,
+    AIV1_START: tl.constexpr,
+):
+    """Map ``(block, sub_core)`` to ``(active, contiguous_worker_id)``.
+
+    Worker ids are ordered by block, with AIV0 before AIV1 inside a block.
+    Inactive workers receive id ``0`` and must guard all work with ``active``.
+    """
+    block_i = block.to(tl.int32)
+    if INCLUDE_AIV0:
+        a0 = (block_i >= AIV0_START) & (block_i < GRID)
+        before0 = tl.minimum(
+            tl.maximum(block_i - AIV0_START, 0), GRID - AIV0_START
+        )
+    else:
+        a0 = block_i >= GRID
+        before0 = tl.full((), 0, tl.int32)
+    if INCLUDE_AIV1:
+        a1 = (block_i >= AIV1_START) & (block_i < GRID)
+        before1 = tl.minimum(
+            tl.maximum(block_i - AIV1_START, 0), GRID - AIV1_START
+        )
+    else:
+        a1 = block_i >= GRID
+        before1 = tl.full((), 0, tl.int32)
+    before = before0 + before1
+    active = tl.where(sub == 0, a0, a1)
+    off1 = tl.where(a0, 1, 0)
+    wid = tl.where(sub == 0, before, before + off1)
+    return active, wid
+
+
+@triton.jit
 def _ctz64(x):
     """Count trailing zero bits of a non-zero scalar int64 bitmask."""
     low32 = x & 0xFFFFFFFF
@@ -689,12 +913,13 @@ def _fused_route_tables(
     pid,
     GRID: tl.constexpr,
     STRIDE: tl.constexpr,
+    NWORKERS: tl.constexpr,
 ):
     """Build per-source/per-destination heavy routing tables in parallel."""
     E: tl.constexpr = P * L
     count_ptr = count_matrix
-    if pid < 2 * P:
-        for task in range(pid, 2 * P, GRID):
+    if pid < NWORKERS:
+        for task in range(pid, 2 * P, NWORKERS):
             if task < P:
                 src_i = task
                 acc2 = tl.full((), 0, tl.int64)
@@ -749,66 +974,77 @@ def _fused_route_scatter(
     SCATTER_READY_BASE: tl.constexpr,
     META_SLOT: tl.constexpr,
     STRIDE: tl.constexpr,
+    INCLUDE_AIV0: tl.constexpr,
+    INCLUDE_AIV1: tl.constexpr,
+    AIV0_START: tl.constexpr,
+    AIV1_START: tl.constexpr,
+    NWORKERS: tl.constexpr,
 ):
     """AscendC RouteOwnedExperts-style stable route compaction.
 
     The global expert range is partitioned into contiguous ownership blocks,
-    one per vector worker (same formula as AscendC ``RouteOwnedExperts``).
-    Each owner scans ``topk_idx`` once per owned expert in 64-lane vector
-    blocks, packs the match mask into a 64-bit word, and emits only the
-    matched flat route ids in ascending slot order.  This replaces the old
-    per-bucket scalar full-slot scan (O(E * B*K) scalar loads) with vectorized
-    compare + popcount/ctz compaction (O(E * B*K / 64) vector work plus one
-    scalar emission per actual route).
+    one per configured vector worker.  Each owner scans ``topk_idx`` once per
+    owned expert in 64-lane vector blocks, packs the match mask into a 64-bit
+    word, and emits only the matched flat route ids in ascending slot order.
+    Inactive workers return immediately; active worker ids are contiguous
+    ``0..NWORKERS-1`` so all experts are owned exactly once.
     """
-    each = E // GRID
-    extra = E % GRID
-    first = pid * each + tl.where(pid < extra, pid, extra)
-    owned = each + tl.where(pid < extra, 1, 0)
-    # Acquire the leader-written bucket offsets / counts before reading them.
-    meta_tok = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
-    chain = dl.consume_token(tl.full((), 0, tl.int32), meta_tok)
-    b_offs = dl.consume_token(bucket_offsets, chain)
-    s_cnts = dl.consume_token(send_counts, chain)
-    # Pack four 64-lane chunks (256 slots) per vector load/reduction.  The
-    # four 64-bit masks are split in registers and emitted in ascending slot
-    # order, preserving the exact stable compaction order of the scalar scan.
-    BLOCK: tl.constexpr = 256
-    offs_1d = tl.arange(0, BLOCK)
-    bit_vals = tl.full((64,), 1, tl.int64) << tl.arange(0, 64).to(tl.int64)
-    for oe_i in range(0, owned):
-        expert = first + oe_i
-        base = tl.load(b_offs + expert).to(tl.int64)
-        count = tl.load(s_cnts + expert).to(tl.int64)
-        if count > 0:
-            run_e = tl.full((), 0, tl.int64)
-            for start in range(0, num_slots, BLOCK):
-                idx = start + offs_1d
-                valid = idx < num_slots
-                ids = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int32)
-                match = valid & (ids == expert)
-                m4 = tl.reshape(match, (4, 64))
-                masks = tl.sum(tl.where(m4, bit_vals[None, :], 0), axis=1)
-                ev, od = tl.split(tl.reshape(masks, (2, 2)))
-                m0, m2 = tl.split(ev)
-                m1, m3 = tl.split(od)
-                s0 = start.to(tl.int64)
-                run_e = _emit_route_mask(
-                    m0, base, run_e, s0, scatter_map, route_pos, bucket_routes
-                )
-                run_e = _emit_route_mask(
-                    m1, base, run_e, s0 + 64, scatter_map, route_pos, bucket_routes
-                )
-                run_e = _emit_route_mask(
-                    m2, base, run_e, s0 + 128, scatter_map, route_pos, bucket_routes
-                )
-                run_e = _emit_route_mask(
-                    m3, base, run_e, s0 + 192, scatter_map, route_pos, bucket_routes
-                )
-        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-        _signal_epoch_set(
-            pipe_flags, SCATTER_READY_BASE + expert, epoch, RANK, STRIDE
-        )
+    GRID_BLOCKS: tl.constexpr = GRID // 2
+    blk = pid // 2
+    sub = pid & 1
+    active, wid = _worker_index(
+        blk, sub, GRID_BLOCKS,
+        INCLUDE_AIV0, INCLUDE_AIV1, AIV0_START, AIV1_START,
+    )
+    if active:
+        each = E // NWORKERS
+        extra = E % NWORKERS
+        first = wid * each + tl.where(wid < extra, wid, extra)
+        owned = each + tl.where(wid < extra, 1, 0)
+        # Acquire the leader-written bucket offsets / counts before reading them.
+        meta_tok = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
+        chain = dl.consume_token(tl.full((), 0, tl.int32), meta_tok)
+        b_offs = dl.consume_token(bucket_offsets, chain)
+        s_cnts = dl.consume_token(send_counts, chain)
+        # Pack four 64-lane chunks (256 slots) per vector load/reduction.  The
+        # four 64-bit masks are split in registers and emitted in ascending slot
+        # order, preserving the exact stable compaction order of the scalar scan.
+        BLOCK: tl.constexpr = 256
+        offs_1d = tl.arange(0, BLOCK)
+        bit_vals = tl.full((64,), 1, tl.int64) << tl.arange(0, 64).to(tl.int64)
+        for oe_i in range(0, owned):
+            expert = first + oe_i
+            base = tl.load(b_offs + expert).to(tl.int64)
+            count = tl.load(s_cnts + expert).to(tl.int64)
+            if count > 0:
+                run_e = tl.full((), 0, tl.int64)
+                for start in range(0, num_slots, BLOCK):
+                    idx = start + offs_1d
+                    valid = idx < num_slots
+                    ids = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int32)
+                    match = valid & (ids == expert)
+                    m4 = tl.reshape(match, (4, 64))
+                    masks = tl.sum(tl.where(m4, bit_vals[None, :], 0), axis=1)
+                    ev, od = tl.split(tl.reshape(masks, (2, 2)))
+                    m0, m2 = tl.split(ev)
+                    m1, m3 = tl.split(od)
+                    s0 = start.to(tl.int64)
+                    run_e = _emit_route_mask(
+                        m0, base, run_e, s0, scatter_map, route_pos, bucket_routes
+                    )
+                    run_e = _emit_route_mask(
+                        m1, base, run_e, s0 + 64, scatter_map, route_pos, bucket_routes
+                    )
+                    run_e = _emit_route_mask(
+                        m2, base, run_e, s0 + 128, scatter_map, route_pos, bucket_routes
+                    )
+                    run_e = _emit_route_mask(
+                        m3, base, run_e, s0 + 192, scatter_map, route_pos, bucket_routes
+                    )
+            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+            _signal_epoch_set(
+                pipe_flags, SCATTER_READY_BASE + expert, epoch, RANK, STRIDE
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -964,34 +1200,29 @@ def _fused_pack_ready_tiles(
     SCATTER_READY_BASE: tl.constexpr,
     PACK_H_TILES: tl.constexpr,
     SIGNAL_STRIDE_C: tl.constexpr,
+    INCLUDE_AIV0: tl.constexpr,
+    INCLUDE_AIV1: tl.constexpr,
+    AIV0_START: tl.constexpr,
+    AIV1_START: tl.constexpr,
+    NWORKERS: tl.constexpr,
 ):
-    """Pack (dst, local_expert, hidden-tile) slices across all vector workers.
+    """Pack (dst, local_expert, hidden-tile) slices across configured workers.
 
-    AIV1 blocks that own DispatchSend stay idle from Pack so they can start
-    streaming UDMA as soon as each bucket's Pack tiles become ready; the
-    remaining vector workers compactly absorb all Pack tasks.
+    By default AIV1 blocks that own DispatchSend stay idle from Pack so they
+    can start streaming UDMA as soon as each bucket's Pack tiles become ready;
+    the remaining configured vector workers compactly absorb all Pack tasks.
     """
     E: tl.constexpr = P * L
     total_tasks = E * PACK_H_TILES
-    if P < GRID:
-        blk_p = pid // 2
-        sub_p = pid & 1
-        skip_pack = (sub_p == 1) & (blk_p < P)
-        prior = tl.minimum(blk_p, P)
-        active_w = pid - prior
-        ACTIVE_P: tl.constexpr = GRID - P
-        if skip_pack == 0:
-            for task in range(active_w, total_tasks, ACTIVE_P):
-                _fused_pack_task(
-                    task, x, x_sf, topk_weights, bucket_routes, send_counts,
-                    bucket_offsets, source_offsets, recv_x, recv_sf, recv_w,
-                    packed_x, packed_sf, packed_w, pipe_flags, epoch, H,
-                    K, TOPK_WEIGHTS_TYPE, RANK, P, L,
-                    PACK_READY_BASE, SCATTER_READY_BASE, PACK_H_TILES,
-                    SIGNAL_STRIDE_C,
-                )
-    else:
-        for task in range(pid, total_tasks, GRID):
+    GRID_BLOCKS: tl.constexpr = GRID // 2
+    blk_p = pid // 2
+    sub_p = pid & 1
+    active, active_w = _worker_index(
+        blk_p, sub_p, GRID_BLOCKS,
+        INCLUDE_AIV0, INCLUDE_AIV1, AIV0_START, AIV1_START,
+    )
+    if active:
+        for task in range(active_w, total_tasks, NWORKERS):
             _fused_pack_task(
                 task, x, x_sf, topk_weights, bucket_routes, send_counts,
                 bucket_offsets, source_offsets, recv_x, recv_sf, recv_w,
@@ -2236,6 +2467,7 @@ def _fused_combine_send(
     SELF_COMBINE_SLOT: tl.constexpr,
     MAX_ELEMS: tl.constexpr,
     ROW_STRIDE: tl.constexpr,
+    SELF_COPY_WORKERS: tl.constexpr,
 ):
     """AIV1: stream completed GMM2 M256 groups back to each source rank.
 
@@ -2410,9 +2642,10 @@ def _fused_combine_send(
                 sig_op="set",
             )
         else:
-            if GRID > P:
+            if SELF_COPY_WORKERS > 0:
                 # Self rows have no network hop.  Collect the per-CV flags
-                # published by the idle AIV1 blocks, then release P1.
+                # published by the configured self-copy AIV1 helpers, then
+                # release P1.
                 for cv in range(0, cv_count):
                     tok_cv_self = _wait_epoch(
                         flags
@@ -2540,14 +2773,14 @@ def _fused_combine_send(
                     sh.ACLSHMEM_SIGNAL_SET,
                     RANK,
                 )
-    if GRID > P:
-        if pid >= P:
-            # Parallel local copy: idle AIV1 blocks claim disjoint CV ranges
-            # of this rank's self-return rows (source == RANK).  Each block
-            # waits only the GMM2 groups covering its rows, copies into
+    if SELF_COPY_WORKERS > 0:
+        if (pid >= P) & (pid < P + SELF_COPY_WORKERS):
+            # Parallel local copy: configured AIV1 helpers claim disjoint CV
+            # ranges of this rank's self-return rows (source == RANK).  Each
+            # block waits only the GMM2 groups covering its rows, copies into
             # ``returned`` and publishes that CV's ready slot independently.
             sw = pid - P
-            nsw = GRID - P
+            nsw = SELF_COPY_WORKERS
             w_chain = tl.full((), 0, tl.int32)
             tok_meta_w = _wait_epoch(
                 pipe_flags + META_SLOT * SIGNAL_STRIDE_C, epoch
@@ -2797,6 +3030,7 @@ def _fused_finalize(
     SHARED_OUT_BASE: tl.constexpr,
     TILE_BN: tl.constexpr,
     SCATTER_READY_BASE: tl.constexpr,
+    SKIP_REMOTE_OWNERS: tl.constexpr,
     ts_row,
     TIMING: tl.constexpr,
 ):
@@ -2807,9 +3041,9 @@ def _fused_finalize(
     order), then waits the SharedGmm2 completion counter of its M256 group.
     There is no global per-peer combine barrier: tokens whose routed+shared
     inputs are already ready proceed independently, matching AscendC's
-    per-token dependency scan.  Remote CombineSend owner slices are
-    redistributed across the remaining vector workers so the tail is not
-    serialized behind UDMA on a few blocks.
+    per-token dependency scan.  With ``SKIP_REMOTE_OWNERS`` remote CombineSend
+    owner slices are redistributed across the remaining vector workers; when
+    disabled all vector workers finalize their own contiguous slices.
     """
     if TIMING:
         _fused_phase_stamp(ts_row, 27)
@@ -2852,41 +3086,55 @@ def _fused_finalize(
     # UDMA and would otherwise serialize a whole token slice after Combine).
     # Extra tokens are spread finely so no worker's tail grows meaningfully.
     if P < GRID:
-        blk_v = pid // 2
-        sub_v = pid & 1
-        remote_owner = (sub_v == 1) & (blk_v < P) & (blk_v != RANK)
-        prior = tl.minimum(blk_v, P)
-        prior = tl.where(RANK < tl.minimum(blk_v, P), prior - 1, prior)
-        active_w = pid - prior
-        ACTIVE_N: tl.constexpr = GRID - (P - 1)
-        own_lo = (pid * B) // GRID
-        own_hi = ((pid + 1) * B) // GRID
-        own_lo = tl.where(remote_owner, 0, own_lo)
-        own_hi = tl.where(remote_owner, 0, own_hi)
-        for b in range(own_lo, own_hi):
-            _fused_finalize_token(
-                b, returned, scat_ptr, topk_idx, bkt_ptr, topk_weights,
-                shared_out, out_y, flags, pipe_flags,
-                B, H, epoch, routed_scale, chain,
-                L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
-                SIGNAL_STRIDE_C, SHARED_OUT_BASE,
-                CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h, h_tiles,
-            )
-        if remote_owner == 0:
-            for eb in range(0, P):
-                if eb != RANK:
-                    ex_pid = 2 * eb + 1
-                    ex_lo = (ex_pid * B) // GRID
-                    ex_hi = ((ex_pid + 1) * B) // GRID
-                    for t in range(ex_lo + active_w, ex_hi, ACTIVE_N):
-                        _fused_finalize_token(
-                            t, returned, scat_ptr, topk_idx, bkt_ptr, topk_weights,
-                            shared_out, out_y, flags, pipe_flags,
-                            B, H, epoch, routed_scale, chain,
-                            L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
-                            SIGNAL_STRIDE_C, SHARED_OUT_BASE,
-                            CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h, h_tiles,
-                        )
+        if SKIP_REMOTE_OWNERS:
+            blk_v = pid // 2
+            sub_v = pid & 1
+            remote_owner = (sub_v == 1) & (blk_v < P) & (blk_v != RANK)
+            prior = tl.minimum(blk_v, P)
+            prior = tl.where(RANK < tl.minimum(blk_v, P), prior - 1, prior)
+            active_w = pid - prior
+            ACTIVE_N: tl.constexpr = GRID - (P - 1)
+            own_lo = (pid * B) // GRID
+            own_hi = ((pid + 1) * B) // GRID
+            own_lo = tl.where(remote_owner, 0, own_lo)
+            own_hi = tl.where(remote_owner, 0, own_hi)
+            for b in range(own_lo, own_hi):
+                _fused_finalize_token(
+                    b, returned, scat_ptr, topk_idx, bkt_ptr, topk_weights,
+                    shared_out, out_y, flags, pipe_flags,
+                    B, H, epoch, routed_scale, chain,
+                    L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
+                    SIGNAL_STRIDE_C, SHARED_OUT_BASE,
+                    CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h, h_tiles,
+                )
+            if remote_owner == 0:
+                for eb in range(0, P):
+                    if eb != RANK:
+                        ex_pid = 2 * eb + 1
+                        ex_lo = (ex_pid * B) // GRID
+                        ex_hi = ((ex_pid + 1) * B) // GRID
+                        for t in range(ex_lo + active_w, ex_hi, ACTIVE_N):
+                            _fused_finalize_token(
+                                t, returned, scat_ptr, topk_idx, bkt_ptr,
+                                topk_weights, shared_out, out_y, flags,
+                                pipe_flags, B, H, epoch, routed_scale, chain,
+                                L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
+                                SIGNAL_STRIDE_C, SHARED_OUT_BASE,
+                                CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h,
+                                h_tiles,
+                            )
+        else:
+            b_lo = (pid * B) // GRID
+            b_hi = ((pid + 1) * B) // GRID
+            for b in range(b_lo, b_hi):
+                _fused_finalize_token(
+                    b, returned, scat_ptr, topk_idx, bkt_ptr, topk_weights,
+                    shared_out, out_y, flags, pipe_flags,
+                    B, H, epoch, routed_scale, chain,
+                    L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
+                    SIGNAL_STRIDE_C, SHARED_OUT_BASE,
+                    CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h, h_tiles,
+                )
     else:
         b_lo = (pid * B) // GRID
         b_hi = ((pid + 1) * B) // GRID
@@ -3053,6 +3301,20 @@ def _fused_megamoe_kernel(
     RELAY_SLOTS: tl.constexpr,
     TS_SLOTS: tl.constexpr,
     TIMING: tl.constexpr,
+    # Per-module worker layout (see FusedWorkerConfig).
+    SCATTER_INCLUDE_AIV0: tl.constexpr,
+    SCATTER_INCLUDE_AIV1: tl.constexpr,
+    SCATTER_AIV0_START: tl.constexpr,
+    SCATTER_AIV1_START: tl.constexpr,
+    SCATTER_WORKERS: tl.constexpr,
+    PACK_INCLUDE_AIV0: tl.constexpr,
+    PACK_INCLUDE_AIV1: tl.constexpr,
+    PACK_AIV0_START: tl.constexpr,
+    PACK_AIV1_START: tl.constexpr,
+    PACK_WORKERS: tl.constexpr,
+    ROUTE_TABLE_WORKERS: tl.constexpr,
+    SELF_COPY_WORKERS: tl.constexpr,
+    FINALIZE_SKIP_REMOTE_OWNERS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     ts_cube_row = ts_ptr + (pid * 3) * TS_SLOTS
@@ -3238,7 +3500,7 @@ def _fused_megamoe_kernel(
             count_ptr_meta, all_bucket_offsets, send_dest_offsets,
             pipe_flags, epoch, RANK, P, L,
             TABLE_SRC_READY_BASE, TABLE_DST_READY_BASE,
-            vpid, GRID_V, STRIDE,
+            vpid, GRID_V, STRIDE, ROUTE_TABLE_WORKERS,
         )
         if TIMING:
             _fused_vec_stamp(ts_ptr, pid, 11, TS_SLOTS)
@@ -3248,6 +3510,8 @@ def _fused_megamoe_kernel(
             pipe_flags, epoch, B * K,
             vpid, GRID_V, RANK, E_TOTAL,
             SCATTER_READY_BASE, META_SLOT, STRIDE,
+            SCATTER_INCLUDE_AIV0, SCATTER_INCLUDE_AIV1,
+            SCATTER_AIV0_START, SCATTER_AIV1_START, SCATTER_WORKERS,
         )
         if TIMING:
             _fused_vec_stamp(ts_ptr, pid, 12, TS_SLOTS)
@@ -3260,6 +3524,8 @@ def _fused_megamoe_kernel(
             pipe_flags, epoch, H, K, TOPK_WEIGHTS_TYPE,
             vpid, GRID_V, RANK, P, L,
             PACK_READY_BASE, SCATTER_READY_BASE, PACK_H_TILES, STRIDE,
+            PACK_INCLUDE_AIV0, PACK_INCLUDE_AIV1,
+            PACK_AIV0_START, PACK_AIV1_START, PACK_WORKERS,
         )
         if TIMING:
             _fused_vec_stamp(ts_ptr, pid, 14, TS_SLOTS)
@@ -3357,6 +3623,7 @@ def _fused_megamoe_kernel(
                 P0_BASE, P1_BASE, META_SLOT,
                 STRIDE, TABLE_SRC_READY_BASE, SELF_COMBINE_SLOT,
                 128 * 1024 * 1024, ROUTED_STRIDE,
+                SELF_COPY_WORKERS,
             )
             if TIMING:
                 _fused_vec_stamp(ts_ptr, pid, 30, TS_SLOTS)
@@ -3371,6 +3638,7 @@ def _fused_megamoe_kernel(
                 (ext.sub_vec_id() == 1)
                 & (pid < P)
                 & (pid != RANK)
+                & FINALIZE_SKIP_REMOTE_OWNERS
             )
             if skip_fin == 0:
                 _fused_finalize(
@@ -3382,7 +3650,7 @@ def _fused_megamoe_kernel(
                     RANK, P, L, K, S,
                     TOPK_WEIGHTS_TYPE, SCALE_ROUTED, ADD_STATS, FLAG_COMBINE, STRIDE,
                     SELF_COMBINE_SLOT, META_SLOT, SHARED_OUT_BASE, TILE_BN,
-                    SCATTER_READY_BASE,
+                    SCATTER_READY_BASE, FINALIZE_SKIP_REMOTE_OWNERS,
                     ts_vec_row, TIMING,
                 )
         else:
@@ -3395,7 +3663,7 @@ def _fused_megamoe_kernel(
                 RANK, P, L, K, S,
                 TOPK_WEIGHTS_TYPE, SCALE_ROUTED, ADD_STATS, FLAG_COMBINE, STRIDE,
                 SELF_COMBINE_SLOT, META_SLOT, SHARED_OUT_BASE, TILE_BN,
-                SCATTER_READY_BASE,
+                SCATTER_READY_BASE, FINALIZE_SKIP_REMOTE_OWNERS,
                 ts_vec_row, TIMING,
             )
         if TIMING:
@@ -3483,12 +3751,19 @@ class FusedMegaMoEPlan:
         buffer,
         activation_clamp=_UNSET,
         routed_scaling_factor=_UNSET,
+        worker_config=None,
     ):
         import torch
 
         self.cfg = cfg
         self.weights = weights
         self.buffer = buffer
+        if worker_config is None:
+            self.worker_config = FusedWorkerConfig()
+        elif isinstance(worker_config, FusedWorkerConfig):
+            self.worker_config = worker_config
+        else:
+            raise TypeError("worker_config must be a FusedWorkerConfig or None")
         buffer.check_geometry(cfg)
         if weights is None or not getattr(weights, "has_routed", False):
             raise ValueError("FusedMegaMoEPlan requires prepared routed weights")
@@ -3664,6 +3939,9 @@ class FusedMegaMoEPlan:
                 f"grid {self._grid} exceeds half of PIPE_RELAY_SLOTS={PIPE_RELAY_SLOTS}"
             )
         self._grid_v = self._grid * 2
+        self._worker_layout = self.worker_config.resolve(
+            P=int(cfg.P), grid=self._grid
+        )
         self.use_parallel_histogram = bool(int(cfg.B_cap) * int(cfg.K) >= 1024)
         self.hist_partial = torch.empty(
             (self._grid_v, int(cfg.P) * int(cfg.L)),
@@ -3683,6 +3961,11 @@ class FusedMegaMoEPlan:
         self._flag_meta = STAGE_METADATA * int(cfg.P)
         self._flag_dispatch = STAGE_DISPATCH * int(cfg.P)
         self._flag_combine = STAGE_COMBINE * int(cfg.P)
+
+    @property
+    def worker_layout(self) -> ResolvedWorkerLayout:
+        """Resolved per-module worker counts/selectors for this plan."""
+        return self._worker_layout
 
     def allocate_timer(self):
         """Return a fresh zeroed SYS_CNT phase timestamp table for diagnostics."""
@@ -3940,6 +4223,21 @@ class FusedMegaMoEPlan:
             RELAY_SLOTS=int(PIPE_RELAY_SLOTS),
             TS_SLOTS=int(TRITON_TIMING_ROW_STRIDE),
             TIMING=timing,
+            SCATTER_INCLUDE_AIV0=bool(self._worker_layout.scatter_include_aiv0),
+            SCATTER_INCLUDE_AIV1=bool(self._worker_layout.scatter_include_aiv1),
+            SCATTER_AIV0_START=int(self._worker_layout.scatter_aiv0_block_start),
+            SCATTER_AIV1_START=int(self._worker_layout.scatter_aiv1_block_start),
+            SCATTER_WORKERS=int(self._worker_layout.scatter_workers),
+            PACK_INCLUDE_AIV0=bool(self._worker_layout.pack_include_aiv0),
+            PACK_INCLUDE_AIV1=bool(self._worker_layout.pack_include_aiv1),
+            PACK_AIV0_START=int(self._worker_layout.pack_aiv0_block_start),
+            PACK_AIV1_START=int(self._worker_layout.pack_aiv1_block_start),
+            PACK_WORKERS=int(self._worker_layout.pack_workers),
+            ROUTE_TABLE_WORKERS=int(self._worker_layout.route_table_workers),
+            SELF_COPY_WORKERS=int(self._worker_layout.self_copy_workers),
+            FINALIZE_SKIP_REMOTE_OWNERS=bool(
+                self._worker_layout.finalize_skip_remote_owners
+            ),
             enable_mixed_cv=True,
             compile_mode="simd",
             disable_auto_inject_block_sync=True,

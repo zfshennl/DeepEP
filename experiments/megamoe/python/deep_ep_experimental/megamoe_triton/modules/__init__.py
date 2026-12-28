@@ -4,7 +4,7 @@
 from .combine import CombineModule, CombineResult
 from .dispatch import DispatchModule, DispatchResult
 from .finalize import FinalizeModule
-from .fused import FusedMegaMoEPlan
+from .fused import FusedMegaMoEPlan, FusedWorkerConfig, ResolvedWorkerLayout
 from .gmm2 import Gmm2Module, gmm2
 from .gmm_swiglu_quant import GmmSwigluQuantModule, gmm_swiglu_quant
 from .input_quant import InputQuantModule, input_quant
@@ -18,11 +18,13 @@ __all__ = [
     "DispatchResult",
     "FinalizeModule",
     "FusedMegaMoEPlan",
+    "FusedWorkerConfig",
     "Gmm2Module",
     "GmmSwigluQuantModule",
     "InputQuantModule",
     "MetadataModule",
     "MetadataResult",
+    "ResolvedWorkerLayout",
     "SharedModule",
     "gmm2",
     "gmm_swiglu_quant",

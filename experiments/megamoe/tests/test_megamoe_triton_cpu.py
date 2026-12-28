@@ -13,6 +13,7 @@ from deep_ep_experimental.megamoe.reference import (
 )
 from deep_ep_experimental.megamoe_triton import (
     FinalizeModule,
+    FusedWorkerConfig,
     PreparedWeights,
     SharedModule,
     TritonPlanConfig,
@@ -83,6 +84,61 @@ def test_config_validation_and_aliases():
     for kwargs in invalid:
         with pytest.raises((ValueError, TypeError)):
             TritonPlanConfig(**kwargs)
+
+
+def test_fused_worker_config_layouts():
+    default = FusedWorkerConfig().resolve(P=4, grid=32)
+    assert default.scatter_workers == 64
+    assert default.pack_workers == 60  # 32 AIV0 + 28 AIV1 (pid < P excluded)
+    assert default.route_table_workers == 8
+    assert default.self_copy_workers == 28
+    assert default.finalize_skip_remote_owners is True
+    assert (
+        default.scatter_aiv0_block_start,
+        default.scatter_aiv1_block_start,
+        default.pack_aiv0_block_start,
+        default.pack_aiv1_block_start,
+    ) == (0, 0, 0, 4)
+
+    report_s1 = FusedWorkerConfig.report_aligned(P=4, grid=32, S=1).resolve(P=4, grid=32)
+    assert report_s1.scatter_include_aiv0 and not report_s1.scatter_include_aiv1
+    assert report_s1.scatter_workers == 32
+    assert not report_s1.pack_include_aiv0 and report_s1.pack_include_aiv1
+    assert report_s1.pack_workers == 28
+    assert report_s1.route_table_workers == 8
+    assert report_s1.self_copy_workers == 3
+    assert report_s1.finalize_skip_remote_owners is False
+    assert FusedWorkerConfig.report_aligned(P=4, grid=32, S=0).resolve(
+        P=4, grid=32
+    ).finalize_skip_remote_owners is True
+
+    custom = FusedWorkerConfig(
+        scatter_include_aiv1=False,
+        scatter_aiv0_block_start=4,
+        pack_include_aiv0=False,
+        pack_aiv1_block_start=0,
+        route_table_workers=4,
+        self_copy_workers=0,
+        finalize_skip_remote_owners=False,
+    ).resolve(P=4, grid=32)
+    assert custom.scatter_workers == 28
+    assert custom.pack_workers == 32
+    assert custom.route_table_workers == 4
+    assert custom.self_copy_workers == 0
+    assert custom.finalize_skip_remote_owners is False
+
+    for kwargs in (
+        dict(scatter_include_aiv0=False, scatter_include_aiv1=False),
+        dict(scatter_include_aiv1=False, scatter_include_aiv0_block_start=32),
+        dict(pack_include_aiv0=False, pack_include_aiv1=False),
+        dict(route_table_workers=0),
+        dict(route_table_workers=9),
+        dict(self_copy_workers=-1),
+        dict(self_copy_workers=29),
+        dict(finalize_skip_remote_owners=1),
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            FusedWorkerConfig(**kwargs).resolve(P=4, grid=32)
 
 
 def test_dsv41_config_and_target_plans():

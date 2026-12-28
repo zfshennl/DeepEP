@@ -34,7 +34,7 @@ from .modules import (
     gmm_swiglu_quant,
     input_quant,
 )
-from .modules.fused import FusedMegaMoEPlan
+from .modules.fused import FusedMegaMoEPlan, FusedWorkerConfig, ResolvedWorkerLayout
 from .pipeline import FusedMegaMoE, SharedMegaMoEPlan, TritonMegaMoEPlan
 from .weights import PreparedWeights, WeightPair, prepare_weights_triton
 
@@ -46,6 +46,7 @@ __all__ = [
     "FinalizeModule",
     "FusedMegaMoE",
     "FusedMegaMoEPlan",
+    "FusedWorkerConfig",
     "Gmm2Module",
     "GmmSwigluQuantModule",
     "InputQuantModule",
@@ -53,6 +54,7 @@ __all__ = [
     "MetadataResult",
     "PreparedWeights",
     "ReceiveLayout",
+    "ResolvedWorkerLayout",
     "SIGNAL_STRIDE",
     "STAGE_COMBINE",
     "STAGE_DISPATCH",

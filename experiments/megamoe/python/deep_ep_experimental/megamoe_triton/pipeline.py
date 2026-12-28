@@ -43,6 +43,7 @@ class TritonMegaMoEPlan:
         *,
         buffer=None,
         single_kernel=False,
+        worker_config=None,
     ):
         self.cfg = cfg
         self.buffer = buffer
@@ -56,6 +57,7 @@ class TritonMegaMoEPlan:
                 weights,
                 buffer=buffer,
                 activation_clamp=resolved_clamp,
+                worker_config=worker_config,
             )
             return
         if not self._distributed:
