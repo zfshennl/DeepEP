@@ -69,6 +69,9 @@ class TritonPlanConfig:
     activation_clamp: float | None = None
     topk_weights_type: int = 0
     routed_scaling_factor: float = 1.0
+    # Low-latency (LL) specializations: packed combine layout and adaptive-M
+    # routed Linear2 tiles.  Correctness is identical when disabled.
+    low_latency: bool = True
 
     def __post_init__(self):
         _require_int("P", self.P, 1)
@@ -79,6 +82,8 @@ class TritonPlanConfig:
         _require_int("S", self.S, 0, 8)
         _require_int("B_cap", self.B_cap, 1, 65536)
         _require_int("topk_weights_type", self.topk_weights_type, 0, 1)
+        if not isinstance(self.low_latency, bool):
+            raise TypeError("low_latency must be bool")
         if self.E is not None:
             _require_int("E", self.E, 1)
         if self.H % 64:

@@ -21,6 +21,7 @@ from .modules.gmm_swiglu_quant import GmmSwigluQuantModule
 from .modules.input_quant import InputQuantModule
 from .modules.metadata import MetadataModule
 from .modules.shared import SharedModule, _UNSET
+from .weights import weight_logical_shape
 
 
 class TritonMegaMoEPlan:
@@ -66,7 +67,10 @@ class TritonMegaMoEPlan:
                     raise ValueError("weights must contain prepared shared weights")
                 if int(cfg.S) != int(weights.num_shared):
                     raise ValueError("configuration S differs from prepared shared weights")
-                if int(cfg.H) != int(weights.shared_w1_data.shape[1]):
+                sw1_shape = weight_logical_shape(
+                    weights.shared_w1_data, weights.shared_format
+                )
+                if int(cfg.H) != int(sw1_shape[1]):
                     raise ValueError("configuration H differs from prepared shared weights")
                 if int(cfg.shared_intermediate) != int(weights.shared_intermediate):
                     raise ValueError("configuration shared_intermediate differs from prepared shared weights")
@@ -91,11 +95,16 @@ class TritonMegaMoEPlan:
             raise ValueError("distributed TritonMegaMoEPlan requires prepared routed weights")
         if int(weights.num_routed) != int(cfg.L):
             raise ValueError("configuration L differs from prepared routed weights")
-        if int(weights.w1_data.shape[1]) != int(cfg.H):
+        if weights.routed_format == "fp4_packed":
+            raise NotImplementedError(
+                "the non-fused distributed debug pipeline does not consume native "
+                "fp4_packed weights; use FusedMegaMoEPlan / single_kernel=True"
+            )
+        r1_shape = weight_logical_shape(weights.w1_data, weights.routed_format)
+        r2_shape = weight_logical_shape(weights.w2_data, weights.routed_format)
+        if int(r1_shape[1]) != int(cfg.H) or int(r2_shape[2]) != int(cfg.H):
             raise ValueError("configuration H differs from prepared routed weights")
-        if int(weights.w2_data.shape[2]) != int(cfg.H):
-            raise ValueError("configuration H differs from prepared routed weights")
-        if int(weights.w1_data.shape[2]) // 2 != int(cfg.I):
+        if int(r1_shape[2]) // 2 != int(cfg.I):
             raise ValueError("configuration I differs from prepared routed weights")
         if int(cfg.S):
             if not getattr(weights, "has_shared", False):

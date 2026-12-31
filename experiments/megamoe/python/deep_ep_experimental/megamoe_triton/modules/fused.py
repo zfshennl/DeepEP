@@ -1,34 +1,48 @@
 # Copyright (c) 2026, DeepEP contributors
-"""TLA single-launch fused W8A8/W4A8-expanded MegaMoE kernel.
+"""TLA single-launch fused W8A8 / native-W4A8 MegaMoE kernel.
 
-The kernel follows the AscendC MegaMoE actor/phase organisation:
+The kernel follows the AscendC MegaMoE actor/phase organisation while using
+the triton-ascend TLA API end to end:
 
-* AIV0 owns metadata, route tables, cumulative statistics and reduction;
-* AIV1 owns symmetric pull-dispatch, GMM1 activation epilogue and direct
-  combine push;
-* AIC owns unified M256/N256 MX GEMM schedules for shared and routed experts.
+* AIV0 supplies the routed native Weight4BitnZ dequant prologue for W4A8
+  (L2 ``US_B8`` nibble expansion into FP8 nZ L1 stages) and shares metadata /
+  reduce work with AIV1;
+* AIV1 owns the GMM1 activation epilogue, and both AIV sub-blocks cooperate on
+  metadata histogram/slot-table, dispatch pull, GMM2 W4 decode and combine
+  push;
+* AIC owns unified M256/N256 MX GEMM schedules for shared and routed experts,
+  including LL adaptive-M routed Linear2 tails.
+
+Weight formats may be mixed per expert side: routed ``fp4_packed`` (native
+packed E2M1 ``[E,K/32,N/16,16,16]`` with +6 E8M0 bias), ``fp8`` or offline
+``fp4_expanded_fp8``; shared supports ``fp8`` / ``fp4_expanded_fp8``.
 
 Phases ``P0``..``P10``:
 
 * P0  persistent device epoch, local symmetric flag reset, peer start join.
 * P1  stage optional BF16 -> MXFP8 quantized input and route metadata into the
       symmetric ``returned`` staging region.
-* P2  publish metadata-ready, then AIV0 pulls peer route metadata to build the
-      per-(source, local-expert) receive histogram.
-* P3  AIV0 builds source offsets, expert offsets, cumulative stats and the
-      M256 compute-group task table.
-* P4  AIV0 fills the stable source-major ``slot_table``.
-* P5  AIV1 pull-dispatch copies routed rows and scales from peer staging into
-      ``recv_x`` / ``recv_sf`` / ``recv_w``; P5b joins dispatch-ready.
-* P6  AIC Linear1 (shared then routed) performs MX GEMM and hands BF16 tiles
-      directly to the paired AIV1 UB through FIX->UB double buffers; AIV1
-      applies SwiGLU and MXFP8 quantization into the activation workspaces.
-* P7  AIC Linear2 (shared then routed) writes BF16 GMM2 results to GM.
-* P8  AIV1 pushes combined rows directly into each source peer's ``returned``
-      buffer using byte DMA views; P8b publishes combine-ready.
+* P2  publish metadata-ready, then both AIV sub-blocks pull peer route
+      metadata to build the per-(source, local-expert) receive histogram using
+      SIMD compares.
+* P3  AIV0 leader builds source offsets, expert offsets, cumulative stats and
+      the M256 compute-group task table.
+* P4  Both AIV sub-blocks fill the stable source-major ``slot_table`` using
+      SIMD match compaction.
+* P5  Both AIV sub-blocks pull-dispatch routed rows and scales from peer
+      staging into ``recv_x`` / ``recv_sf`` / ``recv_w``; P5b joins ready.
+* P6  AIC Linear1 (shared then routed) performs MX GEMM.  Shared W8A8 tiles
+      use FP8 GM loads; routed W4 tiles consume AIV0-dequantized packed FP4
+      B panels through an L1 ring while AIC hands BF16 results to AIV1 via
+      FIX->UB double buffers.  AIV1 applies SwiGLU and MXFP8 quantization.
+* P7  AIC Linear2 (shared then routed) writes BF16 GMM2 results to GM.  Routed
+      W4 uses both AIV sub-blocks to expand packed weights and LL adaptive-M
+      tiles for small expert groups.
+* P8  Both AIV sub-blocks push combined rows directly into each source peer's
+      ``returned`` buffer using byte DMA views; P8b publishes combine-ready.
 * P9  Both AIV sub-blocks reduce route slots in fixed ``k`` order, apply
       route weights, routed-only scaling and shared outputs, and store BF16
-      ``out_y``.
+      ``out_y``.  The LL path uses the packed ``[token*K + k]`` combine layout.
 * P10 cross-rank phase1-finished join and persistent epoch commit.
 
 All data movement, quantization, GEMM and SIMD paths use the triton-ascend
@@ -62,6 +76,7 @@ from ..buffer import (
 )
 from ..config import PIPE_RELAY_SLOTS
 from ..timing import TRITON_TIMING_ROW_STRIDE
+from ..weights import weight_logical_shape
 from .metadata import MetadataModule
 
 
@@ -368,6 +383,8 @@ def _fused_megamoe_kernel(
     MAX_MBLOCKS: tl.constexpr,
     TIMING: tl.constexpr,
     PROFILE_LIMIT: tl.constexpr,
+    ROUTED_W4_PACKED: tl.constexpr,
+    LOW_LATENCY: tl.constexpr,
 ):
     STRIDE: tl.constexpr = 16
     GRID_V: tl.constexpr = GRID * 2
@@ -375,7 +392,11 @@ def _fused_megamoe_kernel(
     P1_BASE: tl.constexpr = 4 * P
     EPOCH_SLOT: tl.constexpr = 5 * P
     P6_BASE: tl.constexpr = 5 * P + 1
-    RED_CHUNK: tl.constexpr = 1024
+    RED_CHUNK: tl.constexpr = 2048
+    W4_STAGES: tl.constexpr = 2
+    W4_CHUNK_KBLOCKS: tl.constexpr = 4
+    W4_BEMPTY_BASE: tl.constexpr = 0
+    W4_BFULL_BASE: tl.constexpr = 4
 
     # ---- on-chip buffers (UB reused across phases; L1/L0C for Cube) ----
     ub_gateup0 = tla.alloc((128, 256), tl.bfloat16, space="ub")
@@ -386,15 +407,22 @@ def _fused_megamoe_kernel(
     epq_flat = tla.reshape(ep_quant, (128 * 128,))
     ep_scale = tla.alloc((128, 32), tl.uint8, space="ub")
     ep_scale_flat = tla.reshape(ep_scale, (128 * 32,))
+    ep_scale_dense = tla.alloc((128 * 4,), tl.uint8, space="ub")
     ep_w_ub = tla.alloc((128,), tl.float32, space="ub")
     x_bf_ub = tla.alloc((1024,), tl.bfloat16, space="ub")
     x_quant_ub = tla.alloc((1024,), tl.float8e4nv, space="ub")
     x_scale_ub = tla.alloc((64,), tl.uint8, space="ub")
-    copy_u8 = tla.alloc((8192,), tl.uint8, space="ub")
+    # Holds one full BF16 row chunk (2 bytes per element) for combine push
+    # and one FP8 row chunk for pull-dispatch.
+    copy_u8 = tla.alloc((16384,), tl.uint8, space="ub")
     meta_ub = tla.alloc((1024,), tl.int32, space="ub")
-    red_acc_ub = tla.alloc((1024,), tl.float32, space="ub")
-    red_row_ub = tla.alloc((1024,), tl.bfloat16, space="ub")
-    red_out_ub = tla.alloc((1024,), tl.bfloat16, space="ub")
+    simd_cnt_ub = tla.alloc((64,), tl.int32, space="ub")
+    match_ub = tla.alloc((64,), tl.int32, space="ub")
+    red_acc_ub = tla.alloc((2048,), tl.float32, space="ub")
+    red_row_ub = tla.alloc((2048,), tl.bfloat16, space="ub")
+    red_out_ub = tla.alloc((2048,), tl.bfloat16, space="ub")
+    w4_packed_ub = tla.alloc((W4_CHUNK_KBLOCKS * BN * 16,), tl.uint8, space="ub")
+    w4_decoded_ub = tla.alloc((W4_CHUNK_KBLOCKS * BN * 32,), tl.float8e4nv, space="ub")
 
     l1_a1 = tla.alloc((BK1 // 32, BM // 16, 16, 32), tl.float8e4nv, space="l1")
     l1_b1 = tla.alloc((BN // 32, BK1 // 16, 16, 32), tl.float8e4nv, space="l1")
@@ -404,7 +432,21 @@ def _fused_megamoe_kernel(
     l1_b2 = tla.alloc((BN // 32, BK2 // 16, 16, 32), tl.float8e4nv, space="l1")
     l1_sa2 = tla.alloc((BM // 16, BK2 // 64, 16, 2), tl.uint8, space="l1")
     l1_sb2 = tla.alloc((BN // 16, BK2 // 64, 16, 2), tl.uint8, space="l1")
-    acc = tla.alloc((BN // 16, BM // 16, 16, 16), tl.float32, space="l0c")
+    # Native packed W4 B ring: each AIV0-produced stage is an FP8 nZ panel
+    # [BK/32, N/16, 16, 32] after SIMD nibble expansion.  P6 and P7 are phase
+    # separated, so one ring serves both Linear1 and Linear2 (BK1 == BK2 when
+    # ROUTED_W4_PACKED is enabled).
+    w4_b = tla.alloc((W4_STAGES * BK1 * BN,), tl.float8e4nv, space="l1")
+    acc_buf = tla.alloc((BM * BN,), tl.float32, space="l0c")
+    acc = tla.reshape(acc_buf, (BN // 16, BM // 16, 16, 16))
+    acc16 = tla.reshape(
+        tla.subview(acc_buf, (0,), (16 * BN,)),
+        (BN // 16, 1, 16, 16),
+    )
+    acc128 = tla.reshape(
+        tla.subview(acc_buf, (0,), (128 * BN,)),
+        (BN // 16, 8, 16, 16),
+    )
 
     if PROFILE_LIMIT != 0:
         # Keep the diagnostic phase-cut variants as mixed AIC+AIV kernels even
@@ -638,6 +680,7 @@ def _fused_megamoe_kernel(
         with tla.scope.vector():
             pid = tla.program_id(0)
             sub = tla.sub_block_id()
+            vpid = pid * 2 + sub
             dev_epoch2 = tla.load_scalar(
                 tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
             ).to(tl.int32)
@@ -651,40 +694,59 @@ def _fused_megamoe_kernel(
                             sh.ACLSHMEM_SIGNAL_SET,
                             peer,
                         )
-            if sub == 0:
-                chain = tl.full((), 0, tl.int32)
-                for peer in tla.range(P):
-                    if peer != RANK:
-                        tok = sh.signal_wait_until(
-                            flags + (0 * P + peer) * STRIDE,
-                            sh.ACLSHMEM_CMP_EQ,
-                            epoch2,
-                        )
-                        chain = dl.consume_token(chain, tok)
-                idx_acq = dl.consume_token(staging_idx, chain)
-                num_slots = B * K
-                for le in tla.range(pid, L, GRID):
-                    expert_global = RANK * L + le
-                    for src in tla.range(P):
-                        r_idx = dl.symm_at(idx_acq, src.to(tl.int32))
-                        cnt = tl.full((), 0, tl.int64)
-                        for base in tla.range(0, num_slots, 1024):
-                            n = tl.minimum(1024, num_slots - base)
-                            tla.load_gm_to_ub(
-                                tla.view(r_idx + base, (n,)),
-                                tla.subview(meta_ub, (0,), (n,)),
+            chain = tl.full((), 0, tl.int32)
+            for peer in tla.range(P):
+                if peer != RANK:
+                    tok = sh.signal_wait_until(
+                        flags + (0 * P + peer) * STRIDE,
+                        sh.ACLSHMEM_CMP_EQ,
+                        epoch2,
+                    )
+                    chain = dl.consume_token(chain, tok)
+            idx_acq = dl.consume_token(staging_idx, chain)
+            num_slots = B * K
+            # Both vector sub-cores participate in the (local_expert, source)
+            # histogram tasks.  Each 64-lane block is reduced with SIMD compare
+            # + vcadd instead of a scalar scan over the staged route ints.
+            for task in tla.range(vpid, L * P, GRID_V):
+                le = task // P
+                src = task - le * P
+                expert_global = (RANK * L + le).to(tl.int32)
+                r_idx = dl.symm_at(idx_acq, src.to(tl.int32))
+                cnt = tl.full((), 0, tl.int64)
+                for base in tla.range(0, num_slots, 1024):
+                    n = tl.minimum(1024, num_slots - base)
+                    tla.load_gm_to_ub(
+                        tla.view(r_idx + base, (n,)),
+                        tla.subview(meta_ub, (0,), (n,)),
+                    )
+                    nvec = n // 64
+                    with tla.scope.simd():
+                        ones = tla.simd.vdup(1, tl.int32)
+                        zeros = tla.simd.vdup(0, tl.int32)
+                        for c in tla.range(nvec):
+                            vals = tla.simd.vlds(meta_ub[c * 64])
+                            mask = tla.simd.vcmps(
+                                vals, expert_global, op=tla.simd.CMP.EQ
                             )
-                            for j in tla.range(n):
-                                jv = tla.load_scalar(
-                                    tla.subview(meta_ub, (j,), (1,))
-                                )
-                                cnt = cnt + (jv == expert_global).to(tl.int64)
-                        tla.store_scalar(
-                            tla.view(
-                                recv_counts + src * L + le, (1,)
-                            ),
-                            cnt,
+                            sel = tla.simd.vsel(mask, ones, zeros)
+                            total_v = tla.simd.vcadd(sel)
+                            tla.simd.vsts(
+                                simd_cnt_ub[c], total_v, dist="ONEPT_B32"
+                            )
+                    for c in tla.range(nvec):
+                        cnt = cnt + tla.load_scalar(
+                            tla.subview(simd_cnt_ub, (c,), (1,))
+                        ).to(tl.int64)
+                    for j in tla.range(nvec * 64, n):
+                        jv = tla.load_scalar(
+                            tla.subview(meta_ub, (j,), (1,))
                         )
+                        cnt = cnt + (jv == expert_global).to(tl.int64)
+                tla.store_scalar(
+                    tla.view(recv_counts + src * L + le, (1,)),
+                    cnt,
+                )
         tla.sync.sync_all(True)
 
     # ------------------------------------------------------------------
@@ -767,49 +829,89 @@ def _fused_megamoe_kernel(
         with tla.scope.vector():
             pid = tla.program_id(0)
             sub = tla.sub_block_id()
-            if sub == 0:
-                num_slots = B * K
-                for le in tla.range(pid, L, GRID):
-                    expert_global = RANK * L + le
-                    for src in tla.range(P):
-                        cnt = tla.load_scalar(
-                            tla.view(recv_counts + src * L + le, (1,))
-                        ).to(tl.int64)
-                        if cnt > 0:
-                            base_row = tla.load_scalar(
-                                tla.view(
-                                    source_offsets + le * P + src, (1,)
+            vpid = pid * 2 + sub
+            num_slots = B * K
+            # Split the stable slot-table fill across (local_expert, source)
+            # tasks on all vector workers; each task owns a disjoint output
+            # range starting at source_offsets[le, src].
+            for task in tla.range(vpid, L * P, GRID_V):
+                le = task // P
+                src = task - le * P
+                cnt = tla.load_scalar(
+                    tla.view(recv_counts + src * L + le, (1,))
+                ).to(tl.int64)
+                if cnt > 0:
+                    expert_global = (RANK * L + le).to(tl.int32)
+                    base_row = tla.load_scalar(
+                        tla.view(source_offsets + le * P + src, (1,))
+                    ).to(tl.int64)
+                    r_idx = dl.symm_at(staging_idx, src.to(tl.int32))
+                    run = tl.full((), 0, tl.int64)
+                    src_shift = src.to(tl.int32) << 24
+                    for base in tla.range(0, num_slots, 1024):
+                        n = tl.minimum(1024, num_slots - base)
+                        tla.load_gm_to_ub(
+                            tla.view(r_idx + base, (n,)),
+                            tla.subview(meta_ub, (0,), (n,)),
+                        )
+                        nvec = n // 64
+                        for c in tla.range(nvec):
+                            base_c = (base + c * 64).to(tl.int32)
+                            with tla.scope.simd():
+                                vals = tla.simd.vlds(meta_ub[c * 64])
+                                pred = tla.simd.vcmps(
+                                    vals, expert_global,
+                                    op=tla.simd.CMP.EQ,
                                 )
-                            ).to(tl.int64)
-                            r_idx = dl.symm_at(
-                                staging_idx, src.to(tl.int32)
+                                ones = tla.simd.vdup(1, tl.int32)
+                                zeros = tla.simd.vdup(0, tl.int32)
+                                sel = tla.simd.vsel(pred, ones, zeros)
+                                cnt_v = tla.simd.vcadd(sel)
+                                tla.simd.vsts(
+                                    simd_cnt_ub[0], cnt_v,
+                                    dist="ONEPT_B32",
+                                )
+                                slots = tla.simd.vci(base_c)
+                                packed_v = tla.simd.vadds(
+                                    slots, src_shift
+                                )
+                                compact = tla.simd.vsqz(packed_v, pred)
+                                tla.simd.vsts(
+                                    match_ub[0], compact,
+                                    dist="NORM_B32",
+                                )
+                            blk_cnt = tla.load_scalar(
+                                tla.subview(simd_cnt_ub, (0,), (1,))
                             )
-                            run = tl.full((), 0, tl.int64)
-                            for base in tla.range(0, num_slots, 1024):
-                                n = tl.minimum(1024, num_slots - base)
-                                tla.load_gm_to_ub(
-                                    tla.view(r_idx + base, (n,)),
-                                    tla.subview(meta_ub, (0,), (n,)),
+                            if blk_cnt > 0:
+                                tla.store_ub_to_gm(
+                                    tla.subview(
+                                        match_ub, (0,), (blk_cnt,)
+                                    ),
+                                    tla.view(
+                                        slot_table + base_row + run,
+                                        (blk_cnt,),
+                                    ),
                                 )
-                                for j in tla.range(n):
-                                    jv = tla.load_scalar(
-                                        tla.subview(meta_ub, (j,), (1,))
-                                    )
-                                    match = (jv == expert_global).to(tl.int32)
-                                    if match != 0:
-                                        slot_flat = base + j
-                                        packed = (
-                                            (src.to(tl.int32) << 24)
-                                            | slot_flat.to(tl.int32)
-                                        )
-                                        tla.store_scalar(
-                                            tla.view(
-                                                slot_table + base_row + run,
-                                                (1,),
-                                            ),
-                                            packed,
-                                        )
-                                    run = run + match.to(tl.int64)
+                                run = run + blk_cnt.to(tl.int64)
+                        for j in tla.range(nvec * 64, n):
+                            jv = tla.load_scalar(
+                                tla.subview(meta_ub, (j,), (1,))
+                            )
+                            match = (jv == expert_global).to(tl.int32)
+                            if match != 0:
+                                slot_flat = base + j
+                                packed = (
+                                    src_shift | slot_flat.to(tl.int32)
+                                )
+                                tla.store_scalar(
+                                    tla.view(
+                                        slot_table + base_row + run,
+                                        (1,),
+                                    ),
+                                    packed,
+                                )
+                            run = run + match.to(tl.int64)
         tla.sync.sync_all(True)
 
     # ------------------------------------------------------------------
@@ -820,77 +922,78 @@ def _fused_megamoe_kernel(
         with tla.scope.vector():
             pid = tla.program_id(0)
             sub = tla.sub_block_id()
+            vpid = pid * 2 + sub
             dev_epoch5 = tla.load_scalar(
                 tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
             ).to(tl.int32)
             epoch5 = tl.maximum(host_epoch.to(tl.int32), dev_epoch5 + 1)
-            if sub == 1:
-                chain = tl.full((), 0, tl.int32)
-                for peer in tla.range(P):
-                    if peer != RANK:
-                        tok = sh.signal_wait_until(
-                            flags + (0 * P + peer) * STRIDE,
-                            sh.ACLSHMEM_CMP_EQ,
-                            epoch5,
-                        )
-                        chain = dl.consume_token(chain, tok)
-                idx_dep = dl.consume_token(staging_idx, chain)
-                sf_acq = dl.consume_token(staging_sf, chain)
-                w_acq = dl.consume_token(staging_w, chain)
-                recv_x_fp8 = recv_x
-                recv_sf_u8 = recv_sf
-                H64 = H.to(tl.int64)
-                total_rows = tla.load_scalar(
-                    tla.view(expert_offsets + L, (1,))
-                ).to(tl.int64)
-                sf_cols = H // 32
-                sf_cols64 = sf_cols.to(tl.int64)
-                for r in tla.range(pid, total_rows.to(tl.int32), GRID):
-                    r64 = r.to(tl.int64)
-                    packed = tla.load_scalar(
-                        tla.view(slot_table + r64, (1,))
-                    ).to(tl.int32)
-                    src = (packed >> 24) & 0xFF
-                    route_slot = (packed & 0xFFFFFF).to(tl.int64)
-                    token = route_slot // K
-                    src = src.to(tl.int32)
-                    remote_x_base = dl.symm_at(staging_x_u8, src)
-                    src_row = remote_x_base + token * H64
-                    dst_row = recv_x_u8 + r64 * H64
-                    for col in tla.range(0, H, 8192):
-                        n = tl.minimum(8192, H - col)
-                        tla.load_gm_to_ub(
-                            tla.view(src_row + col, (n,)),
-                            tla.subview(copy_u8, (0,), (n,)),
-                        )
-                        tla.store_ub_to_gm(
-                            tla.subview(copy_u8, (0,), (n,)),
-                            tla.view(dst_row + col, (n,)),
-                        )
-                    remote_sf = dl.symm_at(sf_acq, src)
-                    src_sf_row = remote_sf + token * sf_cols64
-                    dst_sf_row = recv_sf_u8 + r64 * sf_cols64
-                    for col in tla.range(0, sf_cols, 4096):
-                        n = tl.minimum(4096, sf_cols - col)
-                        tla.load_gm_to_ub(
-                            tla.view(src_sf_row + col, (n,)),
-                            tla.subview(ep_scale_flat, (0,), (n,)),
-                        )
-                        tla.store_ub_to_gm(
-                            tla.subview(ep_scale_flat, (0,), (n,)),
-                            tla.view(dst_sf_row + col, (n,)),
-                        )
-                    remote_w = dl.symm_at(w_acq, src)
+            chain = tl.full((), 0, tl.int32)
+            for peer in tla.range(P):
+                if peer != RANK:
+                    tok = sh.signal_wait_until(
+                        flags + (0 * P + peer) * STRIDE,
+                        sh.ACLSHMEM_CMP_EQ,
+                        epoch5,
+                    )
+                    chain = dl.consume_token(chain, tok)
+            idx_dep = dl.consume_token(staging_idx, chain)
+            sf_acq = dl.consume_token(staging_sf, chain)
+            w_acq = dl.consume_token(staging_w, chain)
+            recv_sf_u8 = recv_sf
+            H64 = H.to(tl.int64)
+            total_rows = tla.load_scalar(
+                tla.view(expert_offsets + L, (1,))
+            ).to(tl.int64)
+            sf_cols = H // 32
+            sf_cols64 = sf_cols.to(tl.int64)
+            # Both vector sub-cores pull disjoint rows; this doubles dispatch
+            # bandwidth versus the earlier AIV1-only owner loop.
+            for r in tla.range(vpid, total_rows.to(tl.int32), GRID_V):
+                r64 = r.to(tl.int64)
+                packed = tla.load_scalar(
+                    tla.view(slot_table + r64, (1,))
+                ).to(tl.int32)
+                src = (packed >> 24) & 0xFF
+                route_slot = (packed & 0xFFFFFF).to(tl.int64)
+                token = route_slot // K
+                src = src.to(tl.int32)
+                remote_x_base = dl.symm_at(staging_x_u8, src)
+                src_row = remote_x_base + token * H64
+                dst_row = recv_x_u8 + r64 * H64
+                for col in tla.range(0, H, 8192):
+                    n = tl.minimum(8192, H - col)
                     tla.load_gm_to_ub(
-                        tla.view(remote_w + route_slot, (1,)),
-                        tla.subview(ep_w_ub, (0,), (1,)),
+                        tla.view(src_row + col, (n,)),
+                        tla.subview(copy_u8, (0,), (n,)),
                     )
-                    wval = tla.load_scalar(
-                        tla.subview(ep_w_ub, (0,), (1,))
+                    tla.store_ub_to_gm(
+                        tla.subview(copy_u8, (0,), (n,)),
+                        tla.view(dst_row + col, (n,)),
                     )
-                    tla.store_scalar(
-                        tla.view(recv_w + r64, (1,)), wval
+                remote_sf = dl.symm_at(sf_acq, src)
+                src_sf_row = remote_sf + token * sf_cols64
+                dst_sf_row = recv_sf_u8 + r64 * sf_cols64
+                for col in tla.range(0, sf_cols, 4096):
+                    n = tl.minimum(4096, sf_cols - col)
+                    tla.load_gm_to_ub(
+                        tla.view(src_sf_row + col, (n,)),
+                        tla.subview(ep_scale_flat, (0,), (n,)),
                     )
+                    tla.store_ub_to_gm(
+                        tla.subview(ep_scale_flat, (0,), (n,)),
+                        tla.view(dst_sf_row + col, (n,)),
+                    )
+                remote_w = dl.symm_at(w_acq, src)
+                tla.load_gm_to_ub(
+                    tla.view(remote_w + route_slot, (1,)),
+                    tla.subview(ep_w_ub, (0,), (1,)),
+                )
+                wval = tla.load_scalar(
+                    tla.subview(ep_w_ub, (0,), (1,))
+                )
+                tla.store_scalar(
+                    tla.view(recv_w + r64, (1,)), wval
+                )
             sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
         tla.sync.sync_all(True)
 
@@ -936,6 +1039,15 @@ def _fused_megamoe_kernel(
             routed_tasks = total_groups * n_n_r
             k_blocks = H // 32
             k_blocks64 = k_blocks.to(tl.int64)
+            if ROUTED_W4_PACKED:
+                # Two B-ring credits let AIV0 prefetch routed packed weights
+                # while Cube runs shared W8A8 work before the routed stream.
+                for s in tl.static_range(W4_STAGES):
+                    tla.sync.block_set_flag(
+                        tla.sync.MODE.INTRA,
+                        tla.sync.PIPE.MTE1,
+                        W4_BEMPTY_BASE + s,
+                    )
             for task in tla.range(pid, shared_tasks, GRID):
                 per_s = n_m_shared * n_n_shared
                 s_idx = task // per_s
@@ -1059,6 +1171,7 @@ def _fused_megamoe_kernel(
                 tla.sync.block_set_flag(
                     tla.sync.MODE.INTRA, tla.sync.PIPE.F, 16 + 2
                 )
+            w4_seq = tl.full((), 0, tl.int32)
             for task in tla.range(pid, routed_tasks, GRID):
                 grp = task // n_n_r
                 nb = task - grp * n_n_r
@@ -1076,89 +1189,152 @@ def _fused_megamoe_kernel(
                 two_half = half_width * 2
                 acts_ptr = recv_x
                 acts_sf = recv_sf
-                w_row_base = w1_data + expert_idx * H64 * two_half
                 ws_row_base = w1_scale + expert_idx * two_half * k_blocks64
-                for k_ofs in tla.range(0, H, BK1):
-                    k_ofs64 = k_ofs.to(tl.int64)
-                    tla.load_gm_to_l1(
-                        tla.view(
-                            acts_ptr + row_start * H64 + k_ofs64,
-                            (rows, BK1),
-                            strides=(H, 1),
-                        ),
-                        l1_a1,
-                    )
-                    b0 = tla.subview(
-                        l1_b1, (0, 0, 0, 0), (4, BK1 // 16, 16, 32)
-                    )
-                    b1 = tla.subview(
-                        l1_b1, (4, 0, 0, 0), (4, BK1 // 16, 16, 32)
-                    )
-                    tla.load_gm_to_l1(
-                        tla.view(
-                            w_row_base + k_ofs64 * two_half + n0.to(tl.int64),
-                            (BK1, 128),
-                            strides=(two_half, 1),
-                        ),
-                        b0,
-                    )
-                    tla.load_gm_to_l1(
-                        tla.view(
-                            w_row_base
-                            + k_ofs64 * two_half
-                            + half_width
-                            + n0.to(tl.int64),
-                            (BK1, 128),
-                            strides=(two_half, 1),
-                        ),
-                        b1,
-                    )
-                    tla.load_gm_to_l1_mx_scale(
-                        tla.view(
-                            acts_sf
-                            + row_start * (H64 // 32)
-                            + k_ofs64 // 32,
-                            (rows, BK1 // 32),
-                            strides=(H // 32, 1),
-                        ),
-                        l1_sa1,
-                    )
-                    sb0 = tla.subview(
-                        l1_sb1, (0, 0, 0, 0), (8, BK1 // 64, 16, 2)
-                    )
-                    sb1 = tla.subview(
-                        l1_sb1, (8, 0, 0, 0), (8, BK1 // 64, 16, 2)
-                    )
-                    tla.load_gm_to_l1_mx_scale(
-                        tla.view(
-                            ws_row_base
-                            + n0.to(tl.int64) * k_blocks64
-                            + k_ofs64 // 32,
-                            (128, BK1 // 32),
-                            strides=(k_blocks, 1),
-                        ),
-                        sb0,
-                    )
-                    tla.load_gm_to_l1_mx_scale(
-                        tla.view(
-                            ws_row_base
-                            + (half_width + n0.to(tl.int64)) * k_blocks64
-                            + k_ofs64 // 32,
-                            (128, BK1 // 32),
-                            strides=(k_blocks, 1),
-                        ),
-                        sb1,
-                    )
-                    if k_ofs == 0:
-                        tla.cube.mmad_mx(
-                            l1_a1, l1_b1, l1_sa1, l1_sb1, acc,
-                            transpose_b=False, clear_accum=True,
+                if ROUTED_W4_PACKED:
+                    for k_ofs in tla.range(0, H, BK1):
+                        k_ofs64 = k_ofs.to(tl.int64)
+                        stage = w4_seq % W4_STAGES
+                        tla.load_gm_to_l1(
+                            tla.view(
+                                acts_ptr + row_start * H64 + k_ofs64,
+                                (rows, BK1),
+                                strides=(H, 1),
+                            ),
+                            l1_a1,
                         )
-                    else:
-                        tla.cube.mmad_mx(
-                            l1_a1, l1_b1, l1_sa1, l1_sb1, acc,
-                            transpose_b=False, clear_accum=False,
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                acts_sf
+                                + row_start * (H64 // 32)
+                                + k_ofs64 // 32,
+                                (rows, BK1 // 32),
+                                strides=(H // 32, 1),
+                            ),
+                            l1_sa1,
                         )
+                        n_base = nb.to(tl.int64) * BN
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                ws_row_base
+                                + n_base * k_blocks64
+                                + k_ofs64 // 32,
+                                (BN, BK1 // 32),
+                                strides=(k_blocks, 1),
+                            ),
+                            l1_sb1,
+                        )
+                        tla.sync.block_wait_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE1,
+                            W4_BFULL_BASE + stage,
+                        )
+                        b_stage = tla.reshape(
+                            tla.subview(
+                                w4_b,
+                                (stage * BK1 * BN,),
+                                (BK1 * BN,),
+                            ),
+                            (BK1 // 32, BN // 16, 16, 32),
+                        )
+                        if k_ofs == 0:
+                            tla.cube.mmad_mx(
+                                l1_a1, b_stage, l1_sa1, l1_sb1, acc,
+                                transpose_b=True, clear_accum=True,
+                            )
+                        else:
+                            tla.cube.mmad_mx(
+                                l1_a1, b_stage, l1_sa1, l1_sb1, acc,
+                                transpose_b=True, clear_accum=False,
+                            )
+                        tla.sync.block_set_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE1,
+                            W4_BEMPTY_BASE + stage,
+                        )
+                        w4_seq = w4_seq + 1
+                else:
+                    w_row_base = w1_data + expert_idx * H64 * two_half
+                    for k_ofs in tla.range(0, H, BK1):
+                        k_ofs64 = k_ofs.to(tl.int64)
+                        tla.load_gm_to_l1(
+                            tla.view(
+                                acts_ptr + row_start * H64 + k_ofs64,
+                                (rows, BK1),
+                                strides=(H, 1),
+                            ),
+                            l1_a1,
+                        )
+                        b0 = tla.subview(
+                            l1_b1, (0, 0, 0, 0), (4, BK1 // 16, 16, 32)
+                        )
+                        b1 = tla.subview(
+                            l1_b1, (4, 0, 0, 0), (4, BK1 // 16, 16, 32)
+                        )
+                        tla.load_gm_to_l1(
+                            tla.view(
+                                w_row_base + k_ofs64 * two_half + n0.to(tl.int64),
+                                (BK1, 128),
+                                strides=(two_half, 1),
+                            ),
+                            b0,
+                        )
+                        tla.load_gm_to_l1(
+                            tla.view(
+                                w_row_base
+                                + k_ofs64 * two_half
+                                + half_width
+                                + n0.to(tl.int64),
+                                (BK1, 128),
+                                strides=(two_half, 1),
+                            ),
+                            b1,
+                        )
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                acts_sf
+                                + row_start * (H64 // 32)
+                                + k_ofs64 // 32,
+                                (rows, BK1 // 32),
+                                strides=(H // 32, 1),
+                            ),
+                            l1_sa1,
+                        )
+                        sb0 = tla.subview(
+                            l1_sb1, (0, 0, 0, 0), (8, BK1 // 64, 16, 2)
+                        )
+                        sb1 = tla.subview(
+                            l1_sb1, (8, 0, 0, 0), (8, BK1 // 64, 16, 2)
+                        )
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                ws_row_base
+                                + n0.to(tl.int64) * k_blocks64
+                                + k_ofs64 // 32,
+                                (128, BK1 // 32),
+                                strides=(k_blocks, 1),
+                            ),
+                            sb0,
+                        )
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                ws_row_base
+                                + (half_width + n0.to(tl.int64)) * k_blocks64
+                                + k_ofs64 // 32,
+                                (128, BK1 // 32),
+                                strides=(k_blocks, 1),
+                            ),
+                            sb1,
+                        )
+                        if k_ofs == 0:
+                            tla.cube.mmad_mx(
+                                l1_a1, l1_b1, l1_sa1, l1_sb1, acc,
+                                transpose_b=False, clear_accum=True,
+                            )
+                        else:
+                            tla.cube.mmad_mx(
+                                l1_a1, l1_b1, l1_sa1, l1_sb1, acc,
+                                transpose_b=False, clear_accum=False,
+                            )
                 if (task > pid) | (pid < shared_tasks):
                     tla.sync.block_wait_flag(
                         tla.sync.MODE.INTRA, tla.sync.PIPE.S, 16 + 3
@@ -1187,10 +1363,111 @@ def _fused_megamoe_kernel(
                     tla.sync.MODE.INTRA, tla.sync.PIPE.F, 16 + 2
                 )
 
-        # paired AIV1 epilogue for the same Linear1 task stream
+        # AIV0 native W4 weight producer and paired AIV1 epilogue.
         with tla.scope.vector():
             pid = tla.program_id(0)
             sub = tla.sub_block_id()
+            if ROUTED_W4_PACKED:
+                if sub == 0:
+                    H64 = H.to(tl.int64)
+                    I_R64 = I_R.to(tl.int64)
+                    total_groups = tla.load_scalar(
+                        tla.view(mblock_offsets + L, (1,))
+                    ).to(tl.int32)
+                    n_n_r = I_R // 128
+                    routed_tasks = total_groups * n_n_r
+                    two_i = I_R64 * 2
+                    w4_seq = tl.full((), 0, tl.int32)
+                    for task in tla.range(pid, routed_tasks, GRID):
+                        grp = task // n_n_r
+                        nb = task - grp * n_n_r
+                        expert_idx = tla.load_scalar(
+                            tla.view(scratch + grp, (1,))
+                        ).to(tl.int64)
+                        n_base = nb.to(tl.int64) * BN
+                        w_base = w1_data + expert_idx * (H64 * two_i // 2)
+                        for k_ofs in tla.range(0, H, BK1):
+                            stage = w4_seq % W4_STAGES
+                            tla.sync.block_wait_flag(
+                                tla.sync.MODE.INTRA,
+                                tla.sync.PIPE.MTE3,
+                                W4_BEMPTY_BASE + stage,
+                            )
+                            k_block0 = (k_ofs // 32).to(tl.int64)
+                            for c in tl.static_range(BK1 // 128):
+                                src_base = (
+                                    w_base
+                                    + (k_block0 + c * W4_CHUNK_KBLOCKS)
+                                    * (two_i * 16)
+                                    + n_base * 16
+                                )
+                                tla.load_gm_to_ub(
+                                    tla.view(
+                                        src_base,
+                                        (W4_CHUNK_KBLOCKS, BN * 16),
+                                        strides=(two_i * 16, 1),
+                                    ),
+                                    tla.reshape(
+                                        w4_packed_ub,
+                                        (W4_CHUNK_KBLOCKS, BN * 16),
+                                    ),
+                                )
+                                with tla.scope.simd():
+                                    shifts = tla.simd.vbitcast(
+                                        tla.simd.vdup(4, "u16"), "i8"
+                                    )
+                                    mag_mask = tla.simd.vdup(0x9c, "u8")
+                                    for group in tla.range(BN // 8):
+                                        for lane4 in tl.static_range(4):
+                                            chunk = group * 4 + lane4
+                                            raw = tla.simd.vbitcast(
+                                                tla.simd.vlds(
+                                                    w4_packed_ub[chunk * 128],
+                                                    dist="US_B8",
+                                                ),
+                                                "i8",
+                                            )
+                                            shifted = tla.simd.vshrs(
+                                                tla.simd.vshl(raw, shifts), 2
+                                            )
+                                            lanes = tla.simd.vbitcast(
+                                                shifted, "u8"
+                                            )
+                                            bits = tla.simd.vand(
+                                                lanes, mag_mask
+                                            )
+                                            fp8 = tla.simd.vbitcast(
+                                                bits, "fp8e4nv"
+                                            )
+                                            tla.simd.vsts(
+                                                w4_decoded_ub[chunk * 256],
+                                                fp8,
+                                                dist="NORM_B8",
+                                            )
+                                dst_off = (
+                                    stage * (BK1 * BN)
+                                    + c * (W4_CHUNK_KBLOCKS * BN * 32)
+                                )
+                                tla.copy_ub_to_l1(
+                                    w4_decoded_ub,
+                                    tla.subview(
+                                        w4_b,
+                                        (dst_off,),
+                                        (W4_CHUNK_KBLOCKS * BN * 32,),
+                                    ),
+                                )
+                            tla.sync.block_set_flag(
+                                tla.sync.MODE.INTRA,
+                                tla.sync.PIPE.MTE3,
+                                W4_BFULL_BASE + stage,
+                            )
+                            w4_seq = w4_seq + 1
+                    for s in tl.static_range(W4_STAGES):
+                        tla.sync.block_wait_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE3,
+                            W4_BEMPTY_BASE + s,
+                        )
             if sub == 1:
                 I_R64 = I_R.to(tl.int64)
                 I_S_PAD64 = I_S_PAD.to(tl.int64)
@@ -1298,12 +1575,12 @@ def _fused_megamoe_kernel(
                                         inv255, sc1,
                                     )
                                     tla.simd.vsts(
-                                        ep_scale_flat[r * 32 + (col // 32)],
+                                        ep_scale_dense[r * 4 + (col // 32)],
                                         tla.simd.vpack(tla.simd.vpack(sc0)),
                                         dist="ONEPT_B8",
                                     )
                                     tla.simd.vsts(
-                                        ep_scale_flat[r * 32 + (col // 32) + 1],
+                                        ep_scale_dense[r * 4 + (col // 32) + 1],
                                         tla.simd.vpack(tla.simd.vpack(sc1)),
                                         dist="ONEPT_B8",
                                     )
@@ -1359,16 +1636,20 @@ def _fused_megamoe_kernel(
                                     strides=(out_stride, 1),
                                 ),
                             )
-                            for rr in tla.range(stage_rows):
-                                tla.store_ub_to_gm(
-                                    tla.subview(ep_scale_flat, (rr * 32,), (4,)),
-                                    tla.view(
-                                        out_sf
-                                        + (dst_row0 + rr) * out_sf_stride
-                                        + n0.to(tl.int64) // 32,
-                                        (4,),
-                                    ),
-                                )
+                            tla.store_ub_to_gm(
+                                tla.subview(
+                                    tla.reshape(ep_scale_dense, (128, 4)),
+                                    (0, 0),
+                                    (stage_rows, 4),
+                                ),
+                                tla.view(
+                                    out_sf
+                                    + dst_row0 * out_sf_stride
+                                    + n0.to(tl.int64) // 32,
+                                    (stage_rows, 4),
+                                    strides=(out_sf_stride, 1),
+                                ),
+                            )
                     tla.sync.block_set_flag(tla.sync.MODE.INTRA, tla.sync.PIPE.MTE3, 3)
                 for task in tla.range(pid, routed_tasks, GRID):
                     grp = task // n_n_r
@@ -1463,12 +1744,12 @@ def _fused_megamoe_kernel(
                                         inv255, sc1,
                                     )
                                     tla.simd.vsts(
-                                        ep_scale_flat[r * 32 + (col // 32)],
+                                        ep_scale_dense[r * 4 + (col // 32)],
                                         tla.simd.vpack(tla.simd.vpack(sc0)),
                                         dist="ONEPT_B8",
                                     )
                                     tla.simd.vsts(
-                                        ep_scale_flat[r * 32 + (col // 32) + 1],
+                                        ep_scale_dense[r * 4 + (col // 32) + 1],
                                         tla.simd.vpack(tla.simd.vpack(sc1)),
                                         dist="ONEPT_B8",
                                     )
@@ -1524,16 +1805,20 @@ def _fused_megamoe_kernel(
                                     strides=(out_stride, 1),
                                 ),
                             )
-                            for rr in tla.range(stage_rows):
-                                tla.store_ub_to_gm(
-                                    tla.subview(ep_scale_flat, (rr * 32,), (4,)),
-                                    tla.view(
-                                        out_sf
-                                        + (dst_row0 + rr) * out_sf_stride
-                                        + n0.to(tl.int64) // 32,
-                                        (4,),
-                                    ),
-                                )
+                            tla.store_ub_to_gm(
+                                tla.subview(
+                                    tla.reshape(ep_scale_dense, (128, 4)),
+                                    (0, 0),
+                                    (stage_rows, 4),
+                                ),
+                                tla.view(
+                                    out_sf
+                                    + dst_row0 * out_sf_stride
+                                    + n0.to(tl.int64) // 32,
+                                    (stage_rows, 4),
+                                    strides=(out_sf_stride, 1),
+                                ),
+                            )
                     tla.sync.block_set_flag(tla.sync.MODE.INTRA, tla.sync.PIPE.MTE3, 3)
         tla.sync.sync_all(True)
 
@@ -1583,6 +1868,20 @@ def _fused_megamoe_kernel(
             n_n_g2 = (H + BN - 1) // BN
             shared_l2_tasks = S * n_m_shared * n_n_g2
             routed_l2_tasks = total_groups * n_n_g2
+            if ROUTED_W4_PACKED:
+                for s in tl.static_range(W4_STAGES):
+                    # Release one credit per AIV sub-core: AIV0 owns counters
+                    # [0,16), AIV1 owns [16,32) on the AIC side.
+                    tla.sync.block_set_flag(
+                        tla.sync.MODE.INTRA,
+                        tla.sync.PIPE.MTE1,
+                        W4_BEMPTY_BASE + s,
+                    )
+                    tla.sync.block_set_flag(
+                        tla.sync.MODE.INTRA,
+                        tla.sync.PIPE.MTE1,
+                        16 + W4_BEMPTY_BASE + s,
+                    )
             for task in tla.range(pid, shared_l2_tasks, GRID):
                 per_s = n_m_shared * n_n_g2
                 s_idx = task // per_s
@@ -1676,6 +1975,7 @@ def _fused_megamoe_kernel(
                         pre_quant=tla.FixpipePreQuantMode.F322BF16,
                     ),
                 )
+            w4_seq = tl.full((), 0, tl.int32)
             for task in tla.range(pid, routed_l2_tasks, GRID):
                 grp = task // n_n_g2
                 nb = task - grp * n_n_g2
@@ -1695,69 +1995,342 @@ def _fused_megamoe_kernel(
                 k_blocks = I_R // 32
                 a_row_base = act_fp8 + row_start * I_R64
                 asf_row_base = act_sf + row_start * (I_R64 // 32)
-                w_base = w2_data + expert_idx * I_R64 * H64
                 ws_base = w2_scale + expert_idx * H64 * k_blocks.to(tl.int64)
                 out_base = routed_out + row_start * ROUTED_STRIDE
                 out_stride = tl.full((), ROUTED_STRIDE, tl.int64)
                 cols = tl.minimum(H - col0, BN)
-                for k_ofs in tla.range(0, k_dim, BK2):
-                    k_ofs64 = k_ofs.to(tl.int64)
-                    tla.load_gm_to_l1(
-                        tla.view(
-                            a_row_base + k_ofs64,
-                            (rows, BK2),
-                            strides=(a_stride, 1),
-                        ),
-                        l1_a2,
-                    )
-                    tla.load_gm_to_l1(
-                        tla.view(
-                            w_base + k_ofs64 * H64 + col0.to(tl.int64),
-                            (BK2, cols),
-                            strides=(H, 1),
-                        ),
-                        l1_b2,
-                    )
-                    tla.load_gm_to_l1_mx_scale(
-                        tla.view(
-                            asf_row_base + k_ofs64 // 32,
-                            (rows, BK2 // 32),
-                            strides=(asf_stride, 1),
-                        ),
-                        l1_sa2,
-                    )
-                    tla.load_gm_to_l1_mx_scale(
-                        tla.view(
-                            ws_base
-                            + col0.to(tl.int64) * k_blocks.to(tl.int64)
-                            + k_ofs64 // 32,
-                            (cols, BK2 // 32),
-                            strides=(k_blocks, 1),
-                        ),
-                        l1_sb2,
-                    )
-                    if k_ofs == 0:
-                        tla.cube.mmad_mx(
-                            l1_a2, l1_b2, l1_sa2, l1_sb2, acc,
-                            transpose_b=False, clear_accum=True,
+                if ROUTED_W4_PACKED:
+                    for k_ofs in tla.range(0, k_dim, BK2):
+                        k_ofs64 = k_ofs.to(tl.int64)
+                        stage = w4_seq % W4_STAGES
+                        tla.load_gm_to_l1(
+                            tla.view(
+                                a_row_base + k_ofs64,
+                                (rows, BK2),
+                                strides=(a_stride, 1),
+                            ),
+                            l1_a2,
                         )
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                asf_row_base + k_ofs64 // 32,
+                                (rows, BK2 // 32),
+                                strides=(asf_stride, 1),
+                            ),
+                            l1_sa2,
+                        )
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                ws_base
+                                + col0.to(tl.int64) * k_blocks.to(tl.int64)
+                                + k_ofs64 // 32,
+                                (BN, BK2 // 32),
+                                strides=(k_blocks, 1),
+                            ),
+                            l1_sb2,
+                        )
+                        tla.sync.block_wait_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE1,
+                            W4_BFULL_BASE + stage,
+                        )
+                        tla.sync.block_wait_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE1,
+                            16 + W4_BFULL_BASE + stage,
+                        )
+                        b_stage = tla.reshape(
+                            tla.subview(
+                                w4_b,
+                                (stage * BK2 * BN,),
+                                (BK2 * BN,),
+                            ),
+                            (BK2 // 32, BN // 16, 16, 32),
+                        )
+                        # LL tail efficiency: use the smallest 16-row M
+                        # class covering this expert group instead of always
+                        # running a full M256 Cube tile.
+                        if LOW_LATENCY:
+                            if k_ofs == 0:
+                                if rows <= 16:
+                                    tla.cube.mmad_mx(
+                                        l1_a2, b_stage, l1_sa2, l1_sb2, acc16,
+                                        transpose_b=True, real_m=16,
+                                        clear_accum=True,
+                                    )
+                                else:
+                                    if rows <= 128:
+                                        tla.cube.mmad_mx(
+                                            l1_a2, b_stage, l1_sa2, l1_sb2, acc128,
+                                            transpose_b=True, real_m=128,
+                                            clear_accum=True,
+                                        )
+                                    else:
+                                        tla.cube.mmad_mx(
+                                            l1_a2, b_stage, l1_sa2, l1_sb2, acc,
+                                            transpose_b=True, clear_accum=True,
+                                        )
+                            else:
+                                if rows <= 16:
+                                    tla.cube.mmad_mx(
+                                        l1_a2, b_stage, l1_sa2, l1_sb2, acc16,
+                                        transpose_b=True, real_m=16,
+                                    )
+                                else:
+                                    if rows <= 128:
+                                        tla.cube.mmad_mx(
+                                            l1_a2, b_stage, l1_sa2, l1_sb2, acc128,
+                                            transpose_b=True, real_m=128,
+                                        )
+                                    else:
+                                        tla.cube.mmad_mx(
+                                            l1_a2, b_stage, l1_sa2, l1_sb2, acc,
+                                            transpose_b=True,
+                                        )
+                        else:
+                            if k_ofs == 0:
+                                tla.cube.mmad_mx(
+                                    l1_a2, b_stage, l1_sa2, l1_sb2, acc,
+                                    transpose_b=True, clear_accum=True,
+                                )
+                            else:
+                                tla.cube.mmad_mx(
+                                    l1_a2, b_stage, l1_sa2, l1_sb2, acc,
+                                    transpose_b=True,
+                                )
+                        tla.sync.block_set_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE1,
+                            W4_BEMPTY_BASE + stage,
+                        )
+                        tla.sync.block_set_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE1,
+                            16 + W4_BEMPTY_BASE + stage,
+                        )
+                        w4_seq = w4_seq + 1
+                    if LOW_LATENCY:
+                        if rows <= 16:
+                            tla.store_l0c_to_gm(
+                                acc16,
+                                tla.view(
+                                    out_base + col0.to(tl.int64),
+                                    (rows, cols),
+                                    strides=(out_stride, 1),
+                                ),
+                                tla.FixpipeL0C2GMParams(
+                                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                    pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                                ),
+                            )
+                        else:
+                            if rows <= 128:
+                                tla.store_l0c_to_gm(
+                                    acc128,
+                                    tla.view(
+                                        out_base + col0.to(tl.int64),
+                                        (rows, cols),
+                                        strides=(out_stride, 1),
+                                    ),
+                                    tla.FixpipeL0C2GMParams(
+                                        dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                        pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                                    ),
+                                )
+                            else:
+                                tla.store_l0c_to_gm(
+                                    acc,
+                                    tla.view(
+                                        out_base + col0.to(tl.int64),
+                                        (rows, cols),
+                                        strides=(out_stride, 1),
+                                    ),
+                                    tla.FixpipeL0C2GMParams(
+                                        dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                        pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                                    ),
+                                )
                     else:
-                        tla.cube.mmad_mx(
-                            l1_a2, l1_b2, l1_sa2, l1_sb2, acc,
-                            transpose_b=False, clear_accum=False,
+                        tla.store_l0c_to_gm(
+                            acc,
+                            tla.view(
+                                out_base + col0.to(tl.int64),
+                                (rows, cols),
+                                strides=(out_stride, 1),
+                            ),
+                            tla.FixpipeL0C2GMParams(
+                                dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                                pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                            ),
                         )
-                tla.store_l0c_to_gm(
-                    acc,
-                    tla.view(
-                        out_base + col0.to(tl.int64),
-                        (rows, cols),
-                        strides=(out_stride, 1),
-                    ),
-                    tla.FixpipeL0C2GMParams(
-                        dma_mode=tla.FixpipeDMAMode.NZ2ND,
-                        pre_quant=tla.FixpipePreQuantMode.F322BF16,
-                    ),
-                )
+                else:
+                    w_base = w2_data + expert_idx * I_R64 * H64
+                    for k_ofs in tla.range(0, k_dim, BK2):
+                        k_ofs64 = k_ofs.to(tl.int64)
+                        tla.load_gm_to_l1(
+                            tla.view(
+                                a_row_base + k_ofs64,
+                                (rows, BK2),
+                                strides=(a_stride, 1),
+                            ),
+                            l1_a2,
+                        )
+                        tla.load_gm_to_l1(
+                            tla.view(
+                                w_base + k_ofs64 * H64 + col0.to(tl.int64),
+                                (BK2, cols),
+                                strides=(H, 1),
+                            ),
+                            l1_b2,
+                        )
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                asf_row_base + k_ofs64 // 32,
+                                (rows, BK2 // 32),
+                                strides=(asf_stride, 1),
+                            ),
+                            l1_sa2,
+                        )
+                        tla.load_gm_to_l1_mx_scale(
+                            tla.view(
+                                ws_base
+                                + col0.to(tl.int64) * k_blocks.to(tl.int64)
+                                + k_ofs64 // 32,
+                                (cols, BK2 // 32),
+                                strides=(k_blocks, 1),
+                            ),
+                            l1_sb2,
+                        )
+                        if k_ofs == 0:
+                            tla.cube.mmad_mx(
+                                l1_a2, l1_b2, l1_sa2, l1_sb2, acc,
+                                transpose_b=False, clear_accum=True,
+                            )
+                        else:
+                            tla.cube.mmad_mx(
+                                l1_a2, l1_b2, l1_sa2, l1_sb2, acc,
+                                transpose_b=False, clear_accum=False,
+                            )
+                    tla.store_l0c_to_gm(
+                        acc,
+                        tla.view(
+                            out_base + col0.to(tl.int64),
+                            (rows, cols),
+                            strides=(out_stride, 1),
+                        ),
+                        tla.FixpipeL0C2GMParams(
+                            dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                            pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                        ),
+                    )
+        if ROUTED_W4_PACKED:
+            with tla.scope.vector():
+                pid = tla.program_id(0)
+                sub = tla.sub_block_id()
+                half = sub.to(tl.int64)
+                H64 = H.to(tl.int64)
+                I_R64 = I_R.to(tl.int64)
+                total_groups = tla.load_scalar(
+                    tla.view(mblock_offsets + L, (1,))
+                ).to(tl.int32)
+                n_n_g2 = H // BN
+                routed_l2_tasks = total_groups * n_n_g2
+                W4_HALF_KB: tl.constexpr = BK2 // 64
+                W4_OUT_BYTES: tl.constexpr = W4_HALF_KB * BN * 32
+                W4_GROUPS: tl.constexpr = (W4_HALF_KB * BN * 16) // 512
+                w4_seq = tl.full((), 0, tl.int32)
+                for task in tla.range(pid, routed_l2_tasks, GRID):
+                    grp = task // n_n_g2
+                    nb = task - grp * n_n_g2
+                    expert_idx = tla.load_scalar(
+                        tla.view(scratch + grp, (1,))
+                    ).to(tl.int64)
+                    col0 = nb.to(tl.int64) * BN
+                    w_base = w2_data + expert_idx * (I_R64 * H64 // 2)
+                    for k_ofs in tla.range(0, I_R, BK2):
+                        stage = w4_seq % W4_STAGES
+                        tla.sync.block_wait_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE3,
+                            W4_BEMPTY_BASE + stage,
+                        )
+                        k_block_base = (k_ofs // 32).to(tl.int64) + half * W4_HALF_KB
+                        src_base = (
+                            w_base
+                            + k_block_base * (H64 * 16)
+                            + col0 * 16
+                        )
+                        tla.load_gm_to_ub(
+                            tla.view(
+                                src_base,
+                                (W4_HALF_KB, BN * 16),
+                                strides=(H64 * 16, 1),
+                            ),
+                            tla.reshape(
+                                w4_packed_ub,
+                                (W4_HALF_KB, BN * 16),
+                            ),
+                        )
+                        with tla.scope.simd():
+                            shifts = tla.simd.vbitcast(
+                                tla.simd.vdup(4, "u16"), "i8"
+                            )
+                            mag_mask = tla.simd.vdup(0x9c, "u8")
+                            for group in tla.range(W4_GROUPS):
+                                for lane4 in tl.static_range(4):
+                                    chunk = group * 4 + lane4
+                                    raw = tla.simd.vbitcast(
+                                        tla.simd.vlds(
+                                            w4_packed_ub[chunk * 128],
+                                            dist="US_B8",
+                                        ),
+                                        "i8",
+                                    )
+                                    shifted = tla.simd.vshrs(
+                                        tla.simd.vshl(raw, shifts), 2
+                                    )
+                                    lanes = tla.simd.vbitcast(
+                                        shifted, "u8"
+                                    )
+                                    bits = tla.simd.vand(
+                                        lanes, mag_mask
+                                    )
+                                    fp8 = tla.simd.vbitcast(
+                                        bits, "fp8e4nv"
+                                    )
+                                    tla.simd.vsts(
+                                        w4_decoded_ub[chunk * 256],
+                                        fp8,
+                                        dist="NORM_B8",
+                                    )
+                        dst_off = (
+                            stage * (BK2 * BN)
+                            + half * W4_OUT_BYTES
+                        )
+                        tla.copy_ub_to_l1(
+                            tla.subview(
+                                w4_decoded_ub,
+                                (0,),
+                                (W4_OUT_BYTES,),
+                            ),
+                            tla.subview(
+                                w4_b,
+                                (dst_off,),
+                                (W4_OUT_BYTES,),
+                            ),
+                        )
+                        tla.sync.block_set_flag(
+                            tla.sync.MODE.INTRA,
+                            tla.sync.PIPE.MTE3,
+                            W4_BFULL_BASE + stage,
+                        )
+                        w4_seq = w4_seq + 1
+                for s in tl.static_range(W4_STAGES):
+                    tla.sync.block_wait_flag(
+                        tla.sync.MODE.INTRA,
+                        tla.sync.PIPE.MTE3,
+                        W4_BEMPTY_BASE + s,
+                    )
         tla.sync.sync_all(True)
 
     # ------------------------------------------------------------------
@@ -1768,47 +2341,49 @@ def _fused_megamoe_kernel(
         with tla.scope.vector():
             pid = tla.program_id(0)
             sub = tla.sub_block_id()
-            if sub == 1:
-                H64 = H.to(tl.int64)
-                B_CAP64 = B_CAP.to(tl.int64)
-                total_rows = tla.load_scalar(
-                    tla.view(expert_offsets + L, (1,))
-                ).to(tl.int64)
-                for r in tla.range(pid, total_rows.to(tl.int32), GRID):
-                    r64 = r.to(tl.int64)
-                    packed = tla.load_scalar(
-                        tla.view(slot_table + r64, (1,))
-                    ).to(tl.int32)
-                    src = ((packed >> 24) & 0xFF).to(tl.int32)
-                    route_slot = (packed & 0xFFFFFF).to(tl.int64)
-                    token = route_slot // K
-                    k_idx = route_slot - token * K
+            vpid = pid * 2 + sub
+            H64 = H.to(tl.int64)
+            B_CAP64 = B_CAP.to(tl.int64)
+            total_rows = tla.load_scalar(
+                tla.view(expert_offsets + L, (1,))
+            ).to(tl.int64)
+            for r in tla.range(vpid, total_rows.to(tl.int32), GRID_V):
+                r64 = r.to(tl.int64)
+                packed = tla.load_scalar(
+                    tla.view(slot_table + r64, (1,))
+                ).to(tl.int32)
+                src = ((packed >> 24) & 0xFF).to(tl.int32)
+                route_slot = (packed & 0xFFFFFF).to(tl.int64)
+                token = route_slot // K
+                k_idx = route_slot - token * K
+                if LOW_LATENCY:
+                    # LL packed combine layout: active rows occupy the compact
+                    # [token*K + k] prefix instead of K strided banks.
+                    combine_row = token * K + k_idx
+                else:
                     combine_row = k_idx * B_CAP64 + token
-                    remote_u8 = dl.symm_at(returned_u8, src)
-                    src_row = (
-                        routed_out_u8
-                        + r64 * ROUTED_STRIDE * 2
+                remote_u8 = dl.symm_at(returned_u8, src)
+                src_row = routed_out_u8 + r64 * ROUTED_STRIDE * 2
+                dst_row = remote_u8 + combine_row * H64 * 2
+                for col in tla.range(0, H, 8192):
+                    n = tl.minimum(8192, H - col)
+                    c64 = col.to(tl.int64)
+                    tla.load_gm_to_ub(
+                        tla.view(src_row + c64 * 2, (n * 2,)),
+                        tla.subview(copy_u8, (0,), (n * 2,)),
                     )
-                    dst_row = remote_u8 + combine_row * H64 * 2
-                    for col in tla.range(0, H, 8192):
-                        n = tl.minimum(8192, H - col)
-                        c64 = col.to(tl.int64)
-                        tla.load_gm_to_ub(
-                            tla.view(src_row + c64 * 2, (n * 2,)),
-                            tla.subview(copy_u8, (0,), (n * 2,)),
-                        )
-                        tla.store_ub_to_gm(
-                            tla.subview(copy_u8, (0,), (n * 2,)),
-                            tla.view(dst_row + c64 * 2, (n * 2,)),
-                            tla.StoreUB2GMParams(
-                                l2_cache_ctrl=tla.StoreL2CachePolicy.NOTALLOC_CLEAN
-                            ),
-                        )
-                for peer in tla.range(P):
-                    if peer != RANK:
-                        sh.quiet_lowlevel(
-                            peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA
-                        )
+                    tla.store_ub_to_gm(
+                        tla.subview(copy_u8, (0,), (n * 2,)),
+                        tla.view(dst_row + c64 * 2, (n * 2,)),
+                        tla.StoreUB2GMParams(
+                            l2_cache_ctrl=tla.StoreL2CachePolicy.NOTALLOC_CLEAN
+                        ),
+                    )
+            for peer in tla.range(P):
+                if peer != RANK:
+                    sh.quiet_lowlevel(
+                        peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA
+                    )
             sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
         tla.sync.sync_all(True)
 
@@ -1880,7 +2455,12 @@ def _fused_megamoe_kernel(
                             tla.view(topk_idx + b64 * K + k, (1,))
                         ).to(tl.int32)
                         if expert >= 0:
-                            combine_row = k.to(tl.int64) * B_CAP64 + b64
+                            if LOW_LATENCY:
+                                combine_row = b64 * K + k.to(tl.int64)
+                            else:
+                                combine_row = (
+                                    k.to(tl.int64) * B_CAP64 + b64
+                                )
                             tla.load_gm_to_ub(
                                 tla.view(
                                     ret_bf + combine_row * H64 + c064,
@@ -2058,14 +2638,29 @@ class FusedMegaMoEPlan:
         buffer.check_geometry(cfg)
         if weights is None or not getattr(weights, "has_routed", False):
             raise ValueError("FusedMegaMoEPlan requires prepared routed weights")
+        weights.validate()
         if int(weights.num_routed) != int(cfg.L):
             raise ValueError("configuration L differs from prepared routed weights")
-        if int(weights.w1_data.shape[1]) != int(cfg.H):
+        w1_e, w1_k, w1_n = weight_logical_shape(weights.w1_data, weights.routed_format)
+        w2_e, w2_k, w2_n = weight_logical_shape(weights.w2_data, weights.routed_format)
+        if w1_e != int(cfg.L) or w2_e != int(cfg.L):
+            raise ValueError("prepared routed weight expert count mismatch")
+        if w1_k != int(cfg.H) or w2_n != int(cfg.H):
             raise ValueError("configuration H differs from prepared routed weights")
-        if int(weights.w2_data.shape[2]) != int(cfg.H):
-            raise ValueError("configuration H differs from prepared routed weights")
-        if int(weights.w1_data.shape[2]) // 2 != int(cfg.I):
+        if w1_n // 2 != int(cfg.I):
             raise ValueError("configuration I differs from prepared routed weights")
+        self._routed_w4_packed = weights.routed_format == "fp4_packed"
+        if self._routed_w4_packed:
+            if weights.shared_format == "fp4_packed":
+                raise NotImplementedError(
+                    "native fp4_packed shared weights are not supported by the "
+                    "fused Triton kernel; use shared_format='fp8'"
+                )
+            if int(cfg.H) % 256 or int(cfg.I) % 128:
+                raise ValueError(
+                    "native packed W4 requires H%256==0 and I%128==0 for the "
+                    "N256 Weight4BitnZ tile stream"
+                )
         if int(cfg.S) > 0:
             if not getattr(weights, "has_shared", False):
                 raise ValueError("configuration S>0 requires prepared shared weights")
@@ -2155,11 +2750,34 @@ class FusedMegaMoEPlan:
 
         # GMM1 K=H; the unified Linear2 phase uses a common BK dividing both
         # routed I and padded shared I_s.
-        self._tile_bk_g1 = _pick_bk(hidden)
-        g2_gcd = math.gcd(inter, inter_s_pad) if int(cfg.S) > 0 else inter
-        self._tile_bk_g2 = _pick_bk(g2_gcd)
-        self._tile_bk_s2 = self._tile_bk_g2
-        self._tile_bk = self._tile_bk_g2
+        if self._routed_w4_packed:
+            # One shared W4 B ring serves Linear1 and Linear2 (the kernel sizes
+            # the ring from BK1), so both projections use a common 128/256 BK
+            # that also divides padded shared K for shared W8A8 GMM2.
+            w4_bk = 0
+            for candidate in (256, 128):
+                if (
+                    hidden % candidate == 0
+                    and inter % candidate == 0
+                    and (int(cfg.S) == 0 or inter_s_pad % candidate == 0)
+                ):
+                    w4_bk = candidate
+                    break
+            if w4_bk == 0:
+                raise ValueError(
+                    "native packed W4 requires a common BK in {128,256} dividing "
+                    f"H={hidden}, I={inter}, I_s_pad={inter_s_pad}"
+                )
+            self._tile_bk_g1 = w4_bk
+            self._tile_bk_g2 = w4_bk
+            self._tile_bk_s2 = w4_bk
+            self._tile_bk = w4_bk
+        else:
+            self._tile_bk_g1 = _pick_bk(hidden)
+            g2_gcd = math.gcd(inter, inter_s_pad) if int(cfg.S) > 0 else inter
+            self._tile_bk_g2 = _pick_bk(g2_gcd)
+            self._tile_bk_s2 = self._tile_bk_g2
+            self._tile_bk = self._tile_bk_g2
         if int(cfg.S) > 0:
             self.shared_gate_up = empty((s_cap, int(cfg.B_cap), 2 * inter_s), torch.bfloat16)
             self.shared_act_fp8 = empty(
@@ -2557,6 +3175,8 @@ class FusedMegaMoEPlan:
             MAX_MBLOCKS=int(buffer.max_mblocks),
             TIMING=timing,
             PROFILE_LIMIT=int(getattr(self, "_profile_limit", 0)),
+            ROUTED_W4_PACKED=bool(self._routed_w4_packed),
+            LOW_LATENCY=bool(getattr(self.cfg, "low_latency", True)),
         )
         return out
 

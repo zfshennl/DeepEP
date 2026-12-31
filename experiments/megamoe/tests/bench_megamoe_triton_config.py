@@ -9,7 +9,13 @@ The full model geometry from the JSON config is kept unchanged
 (H=5120, I=2304, K=6, S=1, clamp=10, deepll-a8w4 prepared weight layout).
 ``B_cap`` is the maximum requested batch size so both bs values share one
 symmetric buffer.  Weight preparation is done outside the timed region in the
-exact prepared FP8/uint8 shapes consumed by the kernel.
+exact prepared native W4A8 layout consumed by the kernel by default:
+routed packed E2M1 ``Weight4BitnZ`` ``[E,K/32,N/16,16,16]`` uint8 + N-major
+E8M0 scales (``--routed-format fp4_packed``), shared FP8
+``[E,K,N]``.  ``--routed-format fp4_expanded_fp8`` keeps the old offline
+expanded W8A8 comparison layout.  The LL specializations (packed combine and
+adaptive-M Linear2 tails) are enabled by default; pass ``--no-low-latency`` to
+compare the legacy layout.
 
 Run (8 cards, one config per torchrun process because ACLSHMEM sessions are
 one-per-process):
@@ -122,39 +128,61 @@ def _load_config(path: str) -> dict:
     raise FileNotFoundError(f"config not found: {path}")
 
 
-def _make_prepared(cfg: TritonPlanConfig, device: torch.device) -> PreparedWeights:
-    """Materialize the exact prepared deepll-a8w4 layouts on device.
+def _make_prepared(
+    cfg: TritonPlanConfig, device: torch.device, routed_format: str = "fp4_packed"
+) -> PreparedWeights:
+    """Materialize prepared deepll-a8w4 layouts on device.
 
-    Values are constant-filled valid FP8/E8M0 bytes; weight preparation is
-    outside the timed forward loop and data values do not affect kernel
-    instruction paths or latency.
+    ``fp4_packed`` is the native AscendC Weight4BitnZ layout consumed by the
+    AIV0 W4 dequant pipeline: packed E2M1 bytes ``[E,K/32,N/16,16,16]`` and
+    N-major E8M0 scales.  ``fp4_expanded_fp8`` keeps the offline-expanded
+    W8A8 comparison layout.  Values are constant-filled valid bytes; weight
+    preparation stays outside the timed forward loop and data values do not
+    affect kernel instruction paths or latency.
     """
     L, H, I, S = int(cfg.L), int(cfg.H), int(cfg.I), int(cfg.S)
+    if routed_format not in ("fp4_packed", "fp4_expanded_fp8"):
+        raise ValueError(f"unsupported routed_format {routed_format!r}")
 
     def fp8_tensor(shape):
         return torch.full(shape, 0x38, dtype=torch.uint8, device=device).view(
             torch.float8_e4m3fn
         )
 
-    def scale_tensor(shape):
-        return torch.full(shape, 127, dtype=torch.uint8, device=device)
+    def u8_tensor(shape, value):
+        return torch.full(shape, value, dtype=torch.uint8, device=device)
 
+    def scale_tensor(shape, value):
+        return torch.full(shape, value, dtype=torch.uint8, device=device)
+
+    if routed_format == "fp4_packed":
+        # scale byte is +6 biased to compensate the 0x9C 2^-6 dequant factor.
+        routed_fields = dict(
+            w1_data=u8_tensor((L, H // 32, (2 * I) // 16, 16, 16), 0x11),
+            w1_scale=scale_tensor((L, 2 * I, H // 32), 133),
+            w2_data=u8_tensor((L, I // 32, H // 16, 16, 16), 0x11),
+            w2_scale=scale_tensor((L, H, I // 32), 133),
+        )
+    else:
+        routed_fields = dict(
+            w1_data=fp8_tensor((L, H, 2 * I)),
+            w1_scale=scale_tensor((L, 2 * I, H // 32), 127),
+            w2_data=fp8_tensor((L, I, H)),
+            w2_scale=scale_tensor((L, H, I // 32), 127),
+        )
     fields = dict(
         format="mixed",
-        routed_format="fp4_expanded_fp8",
+        routed_format=routed_format,
         shared_format="fp8",
-        w1_data=fp8_tensor((L, H, 2 * I)),
-        w1_scale=scale_tensor((L, 2 * I, H // 32)),
-        w2_data=fp8_tensor((L, I, H)),
-        w2_scale=scale_tensor((L, H, I // 32)),
+        **routed_fields,
     )
     if S > 0:
         Is = int(cfg.shared_intermediate)
         fields.update(
             shared_w1_data=fp8_tensor((S, H, 2 * Is)),
-            shared_w1_scale=scale_tensor((S, 2 * Is, H // 32)),
+            shared_w1_scale=scale_tensor((S, 2 * Is, H // 32), 127),
             shared_w2_data=fp8_tensor((S, Is, H)),
-            shared_w2_scale=scale_tensor((S, H, Is // 32)),
+            shared_w2_scale=scale_tensor((S, H, Is // 32), 127),
         )
     return PreparedWeights(**fields)
 
@@ -189,6 +217,16 @@ def main() -> None:
     parser.add_argument("--iters", type=int, default=None)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
+    parser.add_argument(
+        "--routed-format",
+        choices=("fp4_packed", "fp4_expanded_fp8"),
+        default="fp4_packed",
+    )
+    parser.add_argument(
+        "--no-low-latency",
+        action="store_true",
+        help="disable LL packed-combine / adaptive-M specializations",
+    )
     parser.add_argument("--phases", action="store_true", default=True)
     parser.add_argument("--no-phases", dest="phases", action="store_false")
     parser.add_argument("--phase-warmup", type=int, default=2)
@@ -243,17 +281,20 @@ def main() -> None:
             activation_clamp=clamp,
             topk_weights_type=0,
             routed_scaling_factor=1.0,
+            low_latency=not args.no_low_latency,
         )
         if rank == 0:
             print(
                 f"[CONFIG] {cfg_path} world={world} L={L} E={E} H={H} I={I} "
-                f"K={K} S={S} clamp={clamp} numerics={numerics} B_cap={max(bs_list)}",
+                f"K={K} S={S} clamp={clamp} numerics={numerics} "
+                f"routed_format={args.routed_format} "
+                f"low_latency={not args.no_low_latency} B_cap={max(bs_list)}",
                 flush=True,
             )
         buffer = TritonSymmBuffer(dist.group.WORLD, cfg)
         try:
             t0 = time.time()
-            prepared = _make_prepared(cfg, device)
+            prepared = _make_prepared(cfg, device, args.routed_format)
             torch.npu.synchronize()
             dist.barrier()
             if rank == 0:

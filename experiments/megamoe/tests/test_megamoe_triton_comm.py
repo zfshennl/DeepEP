@@ -371,6 +371,8 @@ class _PipelineFixtures:
         self.local_experts = local_experts
         self._routed_raw = {}
         self._routed_unpacked = {}
+        self._routed_w4_raw = {}
+        self._routed_w4_unpacked = {}
         self._shared_raw = {}
         self._shared_unpacked = {}
 
@@ -406,6 +408,38 @@ class _PipelineFixtures:
             ]
         return self._routed_raw[key], self._routed_unpacked[key]
 
+    def routed_w4_raw_for(self, hidden, intermediate):
+        key = (hidden, intermediate)
+        if key not in self._routed_w4_raw:
+            self._routed_w4_raw[key] = [
+                make_weights(
+                    self.local_experts,
+                    hidden,
+                    intermediate,
+                    ROUTED_SEED + owner,
+                    native_fp8=False,
+                )
+                for owner in range(self.world)
+            ]
+            self._routed_w4_unpacked[key] = [
+                (
+                    np.stack(
+                        [
+                            unpack_weight((raw1[0][e], raw1[1][e]), fp8=False)
+                            for e in range(self.local_experts)
+                        ]
+                    ),
+                    np.stack(
+                        [
+                            unpack_weight((raw2[0][e], raw2[1][e]), fp8=False)
+                            for e in range(self.local_experts)
+                        ]
+                    ),
+                )
+                for raw1, raw2 in self._routed_w4_raw[key]
+            ]
+        return self._routed_w4_raw[key], self._routed_w4_unpacked[key]
+
     def shared_raw_for(self, rank, hidden, intermediate, shared_experts):
         key = (rank, hidden, intermediate, shared_experts)
         if key not in self._shared_raw:
@@ -434,8 +468,14 @@ class _PipelineFixtures:
         return self._shared_raw[key], self._shared_unpacked[key]
 
 
-def _prepare_device_weights(rank, world, local_experts, hidden, intermediate, cfg, fixtures):
-    routed_raw, _ = fixtures.routed_raw_for(hidden, intermediate)
+def _prepare_device_weights(
+    rank, world, local_experts, hidden, intermediate, cfg, fixtures,
+    *, routed_format="fp8", shared_format="fp8",
+):
+    if routed_format == "fp4_packed":
+        routed_raw, _ = fixtures.routed_w4_raw_for(hidden, intermediate)
+    else:
+        routed_raw, _ = fixtures.routed_raw_for(hidden, intermediate)
     local_raw1, local_raw2 = routed_raw[rank]
     kwargs = dict(
         l1_weights=(
@@ -446,6 +486,8 @@ def _prepare_device_weights(rank, world, local_experts, hidden, intermediate, cf
             torch.from_numpy(local_raw2[0].copy()),
             torch.from_numpy(local_raw2[1].copy()),
         ),
+        routed_format=routed_format,
+        shared_format=shared_format,
     )
     if int(cfg.S) > 0:
         shared_raw, _ = fixtures.shared_raw_for(rank, hidden, int(cfg.shared_intermediate), int(cfg.S))
@@ -472,7 +514,12 @@ def _prepare_device_weights(rank, world, local_experts, hidden, intermediate, cf
     ):
         value = getattr(prepared, name)
         fields[name] = None if value is None else value.to(device)
-    out = PreparedWeights(format=prepared.format, **fields)
+    out = PreparedWeights(
+        format=prepared.format,
+        routed_format=prepared.routed_format,
+        shared_format=prepared.shared_format,
+        **fields,
+    )
     return out
 
 
@@ -486,9 +533,14 @@ def _pipeline_cpu_golden(
     hidden,
     cfg,
     fixtures,
+    *,
+    routed_format="fp8",
 ):
     batch, topk = routes.shape
-    _, routed_unpacked = fixtures.routed_raw_for(hidden, int(cfg.I))
+    if routed_format == "fp4_packed":
+        _, routed_unpacked = fixtures.routed_w4_raw_for(hidden, int(cfg.I))
+    else:
+        _, routed_unpacked = fixtures.routed_raw_for(hidden, int(cfg.I))
     slot_values = np.zeros((batch, topk, hidden), dtype=np.float32)
     for owner in range(world):
         for le in range(local_experts):
