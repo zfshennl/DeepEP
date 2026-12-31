@@ -1,67 +1,53 @@
 # Copyright (c) 2026, DeepEP contributors
-"""Refactored single-launch fused W8A8/W4A8-expanded MegaMoE kernel.
+"""TLA single-launch fused W8A8/W4A8-expanded MegaMoE kernel.
 
-The Triton kernel is organised by the AscendC MegaMoE URMA phases and actor
-responsibilities (``P0``..``P10``):
+The kernel follows the AscendC MegaMoE actor/phase organisation:
 
-* P0/P1  persistent device epoch generation, AIV-only symmetric flag reset,
-         optional BF16 -> MXFP8 input quant, route histogram.
-* P2/P3  route count exchange, route tables, stable bucket scatter.
-* P4/P5  Pack + DispatchSend (AIV1 peer owner), per-le streaming send with
-         per-peer per-CV ``dispRdy[src][cv]`` publication; Cube waits only the
-         CVs covering each M256 GMM1 group's remote row segments.
-* P6/P7  Shared/Routed GMM1 Cube -> BF16 fixpipe into UB -> SwiGLU/MX quant;
-         routed GMM1/GMM2 use one AscendC-style interleaved M256-group compute
-         task stream with rotated core ownership; paired AIVs consume GMM1 FIX
-         output and relay GMM2 completion in the same task order.  Shared
-         GMM1/Activation/GMM2 use AscendC ``SharedTaskAt`` M256-group /
-         N256 logical tasks, M128 activation slices and per-group completion
-         counters; Finalize waits shared output per M256 token group.
-* P8/P9  SharedGmm2, CombineSend (<=128-row PUT batches, publishes
-         ``combRdy[peer][cv]`` and phase1-finished ``p1[rank]``), fused
-         Finalize/Reduce.  Reduce waits only the per-CV Combine slots for its
-         token's K routes and the shared counter of its M256 group.
-* P10    terminal local join, observe every peer's phase1-finished, commit
-         the persistent device epoch, and the second local join.
+* AIV0 owns metadata, route tables, cumulative statistics and reduction;
+* AIV1 owns symmetric pull-dispatch, GMM1 activation epilogue and direct
+  combine push;
+* AIC owns unified M256/N256 MX GEMM schedules for shared and routed experts.
 
-Compared with the earlier monolithic implementation this version keeps the
-same single-kernel contract while improving both structure and pipeline:
+Phases ``P0``..``P10``:
 
-1. GMM1 -> Activation handoff uses dedicated UB fixpipe slots and BF16
-   pre-quant (``F322BF16``) so the buffers stay clear of ACLSHMEM's reserved
-   staging area.  Routed GMM1 is double-buffered (2 slots); shared GMM1 uses a
-   single slot.  Cube no longer waits for the final activation tile at the end
-   of a GMM1 scope; outstanding free credits are drained once at the terminal
-   join.
-2. Route histogram and route compaction follow AscendC
-   ``RouteOwnedExperts``: every vector worker owns a contiguous global-expert
-   range, scans ``topk_idx`` in 64-lane vector blocks, and compacts matches in
-   deterministic slot order using a 64-bit mask + ctz emission (equivalent to
-   AscendC vector compare + GatherMask/StoreUnAlign).  It avoids both the old
-   per-bucket scalar full-slot scan and the pathologically slow ``tl.cumsum``
-   lowering; the same ownership formula drives both the histogram and the
-   scatter/``scatter_map``/``route_pos``/``bucket_routes`` tables.
-3. GMM2 completion stays on the verified AIV0 ``signal_op ADD`` relay path:
-   Cube hands each tile to its paired AIV0 with a block-local event (10/13),
-   and AIV0 publishes the per-mblock/per-(s,mt) counters.  Direct Cube
-   ``signal_op ADD`` is not used because its ACLSHMEM UB-staging path does not
-   update counters reliably inside the full mixed kernel.
-4. DispatchSend waits for each ``(dst, local_expert)`` bucket independently
-   and starts UDMA sends as soon as that bucket's Pack tiles are ready,
-   instead of waiting for every bucket of the destination.
+* P0  persistent device epoch, local symmetric flag reset, peer start join.
+* P1  stage optional BF16 -> MXFP8 quantized input and route metadata into the
+      symmetric ``returned`` staging region.
+* P2  publish metadata-ready, then AIV0 pulls peer route metadata to build the
+      per-(source, local-expert) receive histogram.
+* P3  AIV0 builds source offsets, expert offsets, cumulative stats and the
+      M256 compute-group task table.
+* P4  AIV0 fills the stable source-major ``slot_table``.
+* P5  AIV1 pull-dispatch copies routed rows and scales from peer staging into
+      ``recv_x`` / ``recv_sf`` / ``recv_w``; P5b joins dispatch-ready.
+* P6  AIC Linear1 (shared then routed) performs MX GEMM and hands BF16 tiles
+      directly to the paired AIV1 UB through FIX->UB double buffers; AIV1
+      applies SwiGLU and MXFP8 quantization into the activation workspaces.
+* P7  AIC Linear2 (shared then routed) writes BF16 GMM2 results to GM.
+* P8  AIV1 pushes combined rows directly into each source peer's ``returned``
+      buffer using byte DMA views; P8b publishes combine-ready.
+* P9  Both AIV sub-blocks reduce route slots in fixed ``k`` order, apply
+      route weights, routed-only scaling and shared outputs, and store BF16
+      ``out_y``.
+* P10 cross-rank phase1-finished join and persistent epoch commit.
+
+All data movement, quantization, GEMM and SIMD paths use the triton-ascend
+TLA API. Cross-rank epoch handshakes use ACLSHMEM ``signal_op`` /
+``signal_wait_until`` slots from ``TritonSymmBuffer.flags``; Cube/Vector FIX
+mailboxes use ``MODE.INTRA`` flags and phase boundaries use
+``tla.sync.sync_all(True)``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+import math
+
 import triton
-import triton.extension.buffer.language as bl
 import triton.language as tl
+import triton.language.extra.tla as tla
 import triton_dist.language as dl
-import triton.language.extra.cann.extension as ext
-from triton.language.extra.cann.extension import semantic as _cann_semantic
-from triton.language.extra.cann.extension.core import builtin as _tl_builtin
 from triton_dist.language.extra import libshmem_device as sh
 
 from deep_ep_experimental.megamoe.numerics import (
@@ -264,2951 +250,30 @@ def _worker_int(name: str, value, minimum: int, maximum: int | None = None) -> i
         raise ValueError(f"{name} must be {bounds}, got {value}")
     return value
 
-
 # ---------------------------------------------------------------------------
-# Low-level helpers: fixpipe, timing, MXFP8 quantization, synchronization
-# ---------------------------------------------------------------------------
-
-
-@_tl_builtin
-def _fixpipe_f322bf16(
-    src,
-    dst,
-    dual_dst_mode=ext.FixpipeDualDstMode.NO_DUAL,
-    dma_mode=ext.FixpipeDMAMode.NZ2ND,
-    _semantic=None,
-):
-    """``ext.fixpipe`` with F32->BF16 rounding (L0C -> BF16 UB)."""
-    return _cann_semantic.fixpipe(
-        src,
-        dst,
-        dma_mode,
-        dual_dst_mode,
-        ext.FixpipePreQuantMode.F322BF16,
-        ext.FixpipePreReluMode.NO_RELU,
-        _semantic,
-    )
-
-
-@triton.jit
-def _sys_cnt_tick(dummy):
-    """Read the NPU system clock for device-side phase attribution."""
-    return tl.inline_asm_elementwise(
-        asm="MOV $0, SYS_CNT;",
-        constraints="=l,l",
-        args=[dummy],
-        dtype=tl.int64,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@triton.jit
-def _fused_phase_stamp(ts_row_ptr, slot: tl.constexpr):
-    """Store one system-clock reading into ``ts_row_ptr[slot]`` (Vector)."""
-    dummy = tl.arange(0, 1)
-    tick = _sys_cnt_tick(dummy)
-    tl.store(ts_row_ptr + slot + dummy, tick)
-
-
-@triton.jit
-def _fused_cube_phase_stamp(ts_row_ptr, slot: tl.constexpr):
-    """Store one SYS_CNT reading from AIC with a direct scalar GM store.
-
-    A scalar ``tl.store`` from a Cube scope is dropped during mixed-kernel
-    lowering; inline ``ST_IO.b64`` keeps the timestamp write in the AIC
-    program.  ``=&l`` prevents the SYS_CNT result from aliasing the address
-    input register.
-    """
-    dummy = tl.arange(0, 1)
-    address = (ts_row_ptr + slot + dummy).to(tl.int64)
-    tl.inline_asm_elementwise(
-        asm="MOV $0, SYS_CNT;\nST_IO.b64 $0, [$1], #0, #0;",
-        constraints="=&l,l",
-        args=[address],
-        dtype=tl.int64,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@triton.jit
-def _fused_cube_stamp(ts_ptr, pid, slot: tl.constexpr, TS_SLOTS: tl.constexpr):
-    """Store one system-clock reading into the AIC row of logical core ``pid``."""
-    row = pid * 3
-    _fused_cube_phase_stamp(ts_ptr + row * TS_SLOTS, slot)
-
-
-@triton.jit
-def _fused_vec_stamp(ts_ptr, pid, slot: tl.constexpr, TS_SLOTS: tl.constexpr):
-    """Store one reading into this AIV sub-block's row of logical core ``pid``."""
-    row = pid * 3 + 1 + ext.sub_vec_id()
-    _fused_phase_stamp(ts_ptr + row * TS_SLOTS, slot)
-
-
-@triton.jit
-def _mxfp8_quantize_rows(x, ROWS: tl.constexpr, COLS: tl.constexpr):
-    """Quantize an FP32 ``[ROWS, COLS]`` tile to MXFP8 E4M3 + E8M0 scales."""
-    groups = x.reshape(ROWS, COLS // 32, 32)
-    amax = tl.max(tl.abs(groups), axis=2)
-    e = tl.where(amax > 0.0, tl.floor(tl.log2(amax)) - 8.0, -127.0)
-    e = tl.maximum(e, -127.0)
-    q = groups * tl.exp2(-e)[:, :, None]
-    q = tl.minimum(tl.maximum(q, -448.0), 448.0)
-    return q.reshape(ROWS, COLS), (e + 127.0).to(tl.int32).to(tl.uint8)
-
-
-@triton.jit
-def _clamped_swiglu(gate, up, limit):
-    """DSV4.1 clamped SwiGLU in FP32 (gate upper bound, up both bounds)."""
-    gate = tl.minimum(gate, limit)
-    up = tl.minimum(tl.maximum(up, -limit), limit)
-    neg_gate = tl.minimum(tl.maximum(-gate, -80.0), 80.0)
-    return gate / (1.0 + tl.exp(neg_gate)) * up
-
-
-@triton.jit
-def _signal_epoch_set(pipe_flags, slot, epoch, RANK: tl.constexpr, STRIDE: tl.constexpr):
-    sh.signal_op(
-        pipe_flags + slot * STRIDE,
-        epoch,
-        sh.ACLSHMEM_SIGNAL_SET,
-        RANK,
-    )
-
-
-@triton.jit
-def _wait_epoch(flag_ptr, epoch):
-    return dl.wait(flag_ptr, 1, "sys", "acquire", waitValue=epoch)
-
-
-@triton.jit
-def _wait_counter_eq(flag_ptr, target):
-    return dl.wait(flag_ptr, 1, "sys", "acquire", waitValue=target)
-
-
-@triton.jit
-def _fused_reset_symmetric_flags(
-    flags,
-    max_cv,
-    pid,
-    GRID: tl.constexpr,
-    P: tl.constexpr,
-    FLAG_BASE: tl.constexpr,
-    P1_BASE: tl.constexpr,
-    DISP_CV_BASE: tl.constexpr,
-    COMB_CV_BASE: tl.constexpr,
-    STRIDE: tl.constexpr,
-):
-    """P1 ResetInvocationFlags for this rank's symmetric signal window.
-
-    Clears the three stage-flag regions, the phase1-finished slots and the
-    per-peer per-CV Dispatch/Combine ready slots for the current batch.  The
-    persistent epoch slot and phase0 start slots are intentionally preserved:
-    a peer's start publication of the new epoch must survive this reset (it
-    can arrive before this rank finishes P1), and old p0 values are rejected
-    by the exact ``== epoch`` wait.  This runs after P10 observed every peer's
-    phase1-finished, so no peer from the previous invocation can still write
-    into the region being cleared.
-    """
-    num_stage: tl.constexpr = FLAG_BASE + P
-    # Stage epoch flags: [0, 3P)
-    for i in range(pid, num_stage, GRID):
-        tl.store(flags + i * STRIDE, 0)
-    # Phase1 finished slots: [P1_BASE, P1_BASE + P)
-    for i in range(pid, P, GRID):
-        tl.store(flags + (P1_BASE + i) * STRIDE, 0)
-    cv_slots = P * max_cv
-    # Dispatch per-CV ready: [DISP_CV_BASE, +P*max_cv)
-    for i in range(pid, cv_slots, GRID):
-        tl.store(flags + (DISP_CV_BASE + i) * STRIDE, 0)
-    # Combine per-CV ready: [COMB_CV_BASE, +P*max_cv)
-    for i in range(pid, cv_slots, GRID):
-        tl.store(flags + (COMB_CV_BASE + i) * STRIDE, 0)
-
-
-# ---------------------------------------------------------------------------
-# P1: input quantization and parallel route histogram
+# TLA fused MegaMoE kernel (aligned with the AscendC MegaMoE actor/phase
+# design: AIV0 metadata/reduce, AIV1 dispatch/epilogue/combine, AIC unified
+# M256/N256 MX GEMM schedules, DIRECT FIX->AIV1 UB handoff, symmetric
+# pull-dispatch and direct remote combine writes).
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
-def _fused_input_quant(
-    x_bf16,
-    x_fp8,
-    x_sf,
-    B,
-    H,
-    pid,
-    GRID: tl.constexpr,
-    QBM: tl.constexpr,
-):
-    BH: tl.constexpr = 64
-    sf_total = H // 32
-    m_tiles = tl.cdiv(B, QBM)
-    h_tiles = H // BH
-    total_tasks = m_tiles * h_tiles
-    q_rows = tl.arange(0, QBM)
-    q_cols = tl.arange(0, BH)
-    q_g = tl.arange(0, 2)
-    for task in range(pid, total_tasks, GRID):
-        mt = task // h_tiles
-        ht = task % h_tiles
-        rows = mt * QBM + q_rows
-        rmask = rows < B
-        cols = ht * BH + q_cols
-        values = tl.load(
-            x_bf16 + rows[:, None].to(tl.int64) * H + cols[None, :],
-            mask=rmask[:, None],
-            other=0.0,
-        ).to(tl.float32)
-        q, sf = _mxfp8_quantize_rows(values, QBM, BH)
-        tl.store(
-            x_fp8 + rows[:, None].to(tl.int64) * H + cols[None, :],
-            q.to(x_fp8.dtype.element_ty),
-            mask=rmask[:, None],
-        )
-        gcols = ht * 2 + q_g
-        tl.store(
-            x_sf + rows[:, None].to(tl.int64) * sf_total + gcols[None, :],
-            sf,
-            mask=rmask[:, None] & (gcols[None, :] < sf_total),
-        )
-
-
-@triton.jit
-def _scan2(x):
-    e, o = tl.split(tl.reshape(x, (1, 2)))
-    s = e + o
-    return tl.reshape(tl.join(e, s), (2,))
-
-
-@triton.jit
-def _scan4(x):
-    e, o = tl.split(tl.reshape(x, (2, 2)))
-    ps = _scan2(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (4,))
-
-
-@triton.jit
-def _scan8(x):
-    e, o = tl.split(tl.reshape(x, (4, 2)))
-    ps = _scan4(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (8,))
-
-
-@triton.jit
-def _scan16(x):
-    e, o = tl.split(tl.reshape(x, (8, 2)))
-    ps = _scan8(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (16,))
-
-
-@triton.jit
-def _scan32(x):
-    e, o = tl.split(tl.reshape(x, (16, 2)))
-    ps = _scan16(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (32,))
-
-
-@triton.jit
-def _scan64(x):
-    e, o = tl.split(tl.reshape(x, (32, 2)))
-    ps = _scan32(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (64,))
-
-
-@triton.jit
-def _scan128(x):
-    e, o = tl.split(tl.reshape(x, (64, 2)))
-    ps = _scan64(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (128,))
-
-
-@triton.jit
-def _scan256(x):
-    e, o = tl.split(tl.reshape(x, (128, 2)))
-    ps = _scan128(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (256,))
-
-
-@triton.jit
-def _scan512(x):
-    e, o = tl.split(tl.reshape(x, (256, 2)))
-    ps = _scan256(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (512,))
-
-
-@triton.jit
-def _scan1024(x):
-    e, o = tl.split(tl.reshape(x, (512, 2)))
-    ps = _scan512(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (1024,))
-
-
-@triton.jit
-def _scan2048(x):
-    e, o = tl.split(tl.reshape(x, (1024, 2)))
-    ps = _scan1024(e + o)
-    return tl.reshape(tl.join(ps - o, ps), (2048,))
-
-
-@triton.jit
-def _scan_any(x):
-    if x.shape[0] == 1:
-        return x
-    elif x.shape[0] == 2:
-        return _scan2(x)
-    elif x.shape[0] == 4:
-        return _scan4(x)
-    elif x.shape[0] == 8:
-        return _scan8(x)
-    elif x.shape[0] == 16:
-        return _scan16(x)
-    elif x.shape[0] == 32:
-        return _scan32(x)
-    elif x.shape[0] == 64:
-        return _scan64(x)
-    elif x.shape[0] == 128:
-        return _scan128(x)
-    elif x.shape[0] == 256:
-        return _scan256(x)
-    elif x.shape[0] == 512:
-        return _scan512(x)
-    elif x.shape[0] == 1024:
-        return _scan1024(x)
-    else:
-        return _scan2048(x)
-
-
-@triton.jit
-def _worker_index(
-    block,
-    sub,
-    GRID: tl.constexpr,
-    INCLUDE_AIV0: tl.constexpr,
-    INCLUDE_AIV1: tl.constexpr,
-    AIV0_START: tl.constexpr,
-    AIV1_START: tl.constexpr,
-):
-    """Map ``(block, sub_core)`` to ``(active, contiguous_worker_id)``.
-
-    Worker ids are ordered by block, with AIV0 before AIV1 inside a block.
-    Inactive workers receive id ``0`` and must guard all work with ``active``.
-    """
-    block_i = block.to(tl.int32)
-    if INCLUDE_AIV0:
-        a0 = (block_i >= AIV0_START) & (block_i < GRID)
-        before0 = tl.minimum(
-            tl.maximum(block_i - AIV0_START, 0), GRID - AIV0_START
-        )
-    else:
-        a0 = block_i >= GRID
-        before0 = tl.full((), 0, tl.int32)
-    if INCLUDE_AIV1:
-        a1 = (block_i >= AIV1_START) & (block_i < GRID)
-        before1 = tl.minimum(
-            tl.maximum(block_i - AIV1_START, 0), GRID - AIV1_START
-        )
-    else:
-        a1 = block_i >= GRID
-        before1 = tl.full((), 0, tl.int32)
-    before = before0 + before1
-    active = tl.where(sub == 0, a0, a1)
-    off1 = tl.where(a0, 1, 0)
-    wid = tl.where(sub == 0, before, before + off1)
-    return active, wid
-
-
-@triton.jit
-def _ctz64(x):
-    """Count trailing zero bits of a non-zero scalar int64 bitmask."""
-    low32 = x & 0xFFFFFFFF
-    use_hi = low32 == 0
-    v = tl.where(use_hi, (x >> 32) & 0xFFFFFFFF, low32)
-    pos = tl.where(use_hi, 32, 0).to(tl.int64)
-    c = (v & 0xFFFF) == 0
-    pos = pos + tl.where(c, 16, 0)
-    v = tl.where(c, v >> 16, v)
-    c = (v & 0xFF) == 0
-    pos = pos + tl.where(c, 8, 0)
-    v = tl.where(c, v >> 8, v)
-    c = (v & 0xF) == 0
-    pos = pos + tl.where(c, 4, 0)
-    v = tl.where(c, v >> 4, v)
-    c = (v & 0x3) == 0
-    pos = pos + tl.where(c, 2, 0)
-    v = tl.where(c, v >> 2, v)
-    c = (v & 0x1) == 0
-    pos = pos + tl.where(c, 1, 0)
-    return pos
-
-
-@triton.jit
-def _emit_route_mask(mask, base, run_e, slot_base, scatter_map, route_pos, bucket_routes):
-    """Emit ascending matched slot positions from a 64-bit lane mask."""
-    while mask != 0:
-        bitpos = _ctz64(mask)
-        slot = slot_base + bitpos
-        row = base + run_e
-        tl.store(scatter_map + slot, row)
-        tl.store(route_pos + slot, run_e)
-        tl.store(bucket_routes + row, slot)
-        run_e += 1
-        mask = mask & (mask - 1)
-    return run_e
-
-
-@triton.jit
-def _fused_metadata_hist_partial(
-    topk_idx,
-    hist_partial,
-    B,
-    K: tl.constexpr,
-    pid,
-    GRID: tl.constexpr,
-    E: tl.constexpr,
-    BLOCK_SLOTS: tl.constexpr,
-):
-    """AscendC RouteOwnedExperts-style contiguous-expert route histogram.
-
-    Every vector worker owns a contiguous range of global experts and scans
-    ``topk_idx`` in vector blocks, comparing each block against all owned
-    experts at once.  This mirrors AscendC's per-worker ``CompactOwnedExperts``
-    ownership and removes the old all-experts x all-workers partial histogram.
-    Only the owned column range of each worker's ``hist_partial`` row is
-    written; the leader reads each expert from its unique owner row.
-    """
-    HBLOCK: tl.constexpr = 256
-    each = E // GRID
-    extra = E % GRID
-    first = pid * each + tl.where(pid < extra, pid, extra)
-    owned = each + tl.where(pid < extra, 1, 0)
-    OWNED_PAD: tl.constexpr = triton.next_power_of_2((E + GRID - 1) // GRID)
-    oe = tl.arange(0, OWNED_PAD)
-    experts_owned = first + oe
-    valid_owned = oe < owned
-    counts = tl.zeros((OWNED_PAD,), dtype=tl.int32)
-    num_slots = B * K
-    offs = tl.arange(0, HBLOCK)
-    for start in range(0, num_slots, HBLOCK):
-        idx = start + offs
-        valid = idx < num_slots
-        ids = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int32)
-        match = (
-            (ids[None, :] == experts_owned[:, None])
-            & valid[None, :]
-            & valid_owned[:, None]
-        )
-        counts += tl.sum(match.to(tl.int32), axis=1)
-    tl.store(
-        hist_partial + pid * E + experts_owned,
-        counts.to(tl.int64),
-        mask=valid_owned,
-    )
-    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-
-
-# ---------------------------------------------------------------------------
-# P2/P3: route count exchange, tables and bucket scatter
-# ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _fused_metadata_exchange(
-    topk_idx,
-    count_matrix,
-    flags,
-    recv_counts,
-    expert_offsets,
-    source_offsets,
-    bucket_offsets,
-    send_counts,
-    send_dest_offsets,
-    expert_counts,
-    mblock_offsets,
-    scratch,
-    hist_partial,
-    B,
-    epoch,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    L: tl.constexpr,
-    K: tl.constexpr,
-    FLAG_BASE: tl.constexpr,
-    P0_BASE: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-    BLOCK_SLOTS: tl.constexpr,
-    PARALLEL_HISTOGRAM: tl.constexpr,
-    NUM_WORKERS: tl.constexpr,
-    MAX_MBLOCKS: tl.constexpr,
-):
-    """Leader-side count exchange and routing offset tables (P2/P3).
-
-    ``mblock_offsets`` now stores M256 compute-group offsets and the task
-    table in ``scratch`` maps every group to ``(expert, row_start, rows)``.
-    The three fixed-stride fields mirror AscendC's routeSummary task output
-    without changing the kernel ABI.
-    """
-    E: tl.constexpr = P * L
-    EB: tl.constexpr = triton.next_power_of_2(E)
-    eb = tl.arange(0, EB)
-    num_slots = B * K
-
-    if PARALLEL_HISTOGRAM:
-        # Inverse of the contiguous expert ownership partition used by
-        # _fused_metadata_hist_partial: every expert is read from the unique
-        # worker row that owns it instead of summing NUM_WORKERS rows.
-        each_w = E // NUM_WORKERS
-        extra_w = E % NUM_WORKERS
-        high_span = extra_w * (each_w + 1)
-        if each_w > 0:
-            owner_eb = tl.where(
-                eb < high_span,
-                eb // (each_w + 1),
-                extra_w + (eb - high_span) // each_w,
-            )
-        else:
-            owner_eb = eb
-        owner_eb = tl.where(eb < E, owner_eb, 0)
-        counts = tl.load(
-            hist_partial + owner_eb * E + eb,
-            mask=eb < E,
-            other=0,
-        )
-    else:
-        counts = tl.zeros((EB,), dtype=tl.int64)
-        for base in range(0, num_slots, BLOCK_SLOTS):
-            idx = base + tl.arange(0, BLOCK_SLOTS)
-            valid = idx < num_slots
-            experts = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int64)
-            matches = (experts[None, :] == eb[:, None]) & valid[None, :]
-            counts += tl.sum(matches.to(tl.int64), axis=1)
-    local_row = count_matrix + RANK * E
-    tl.store(local_row + eb, counts, mask=eb < E)
-
-    # P0/P3 start handshake: wait until each peer has reset its symmetric
-    # signal window and published p0[rank] == epoch before writing into it.
-    chain = tl.full((), 0, tl.int32)
-    for peer in range(P):
-        if peer != RANK:
-            p0_tok = _wait_epoch(flags + (P0_BASE + peer) * SIGNAL_STRIDE_C, epoch)
-            chain = dl.consume_token(chain, p0_tok)
-
-    # Broadcast the local count row over UDMA, then publish each peer epoch.
-    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-    for peer in range(P):
-        if peer != RANK:
-            sh.putmem_nbi_lowlevel(
-                local_row,
-                local_row,
-                E * 8,
-                peer,
-                transport=sh.ACLSHMEM_TRANSPORT_UDMA,
-            )
-    for peer in range(P):
-        if peer != RANK:
-            sh.quiet_lowlevel(peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
-            dl.notify(
-                flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
-                peer,
-                signal=epoch,
-                sig_op="set",
-            )
-
-    for peer in range(P):
-        if peer != RANK:
-            token = _wait_epoch(flags + (FLAG_BASE + peer) * SIGNAL_STRIDE_C, epoch)
-            chain = dl.consume_token(chain, token)
-    count_ptr = dl.consume_token(count_matrix, chain)
-
-    # Vectorized table build: keep routing metadata off the scalar GM path.
-    # L and E are small, so one vector pass per source replaces the previous
-    # O(P*L) scalar load/store loops (which dominated route prepare latency).
-    LEB: tl.constexpr = triton.next_power_of_2(L)
-    le_i = tl.arange(0, LEB)
-    le_mask = le_i < L
-    incoming = tl.zeros((LEB,), dtype=tl.int64)
-    for src in range(P):
-        row = tl.load(
-            count_ptr + (src * P + RANK) * L + le_i,
-            mask=le_mask,
-            other=0,
-        )
-        tl.store(recv_counts + src * L + le_i, row, mask=le_mask)
-        incoming += row
-    tl.store(expert_counts + le_i, incoming, mask=le_mask)
-
-    # Register-only prefix scans (split/join) stay in the SIMD pipeline;
-    # tl.cumsum lowers through a SIMT helper and switches the kernel to
-    # mix_simd_simt, deoptimizing later vector phases.
-    incoming32 = incoming.to(tl.int32)
-    pref = _scan_any(incoming32).to(tl.int64)
-    expert_off = pref - incoming
-    total = tl.sum(incoming, axis=0)
-    tl.store(expert_offsets + le_i, expert_off, mask=le_mask)
-    tl.store(expert_offsets + L, total)
-    ngroups = (incoming + 255) // 256
-    ng32 = ngroups.to(tl.int32)
-    grp_pref = _scan_any(ng32).to(tl.int64)
-    mblock_off = grp_pref - ngroups
-    grp_total = tl.sum(ngroups, axis=0)
-    tl.store(mblock_offsets + le_i, mblock_off, mask=le_mask)
-    tl.store(mblock_offsets + L, grp_total)
-
-    src_acc = tl.zeros((LEB,), dtype=tl.int64)
-    for src in range(P):
-        row = tl.load(
-            count_ptr + (src * P + RANK) * L + le_i,
-            mask=le_mask,
-            other=0,
-        )
-        tl.store(
-            source_offsets + le_i * P + src,
-            expert_off + src_acc,
-            mask=le_mask,
-        )
-        src_acc += row
-
-    # Materialize the M256 compute-group task table (AscendC routeSummary).
-    task_expert = scratch
-    task_row_start = scratch + MAX_MBLOCKS
-    task_rows = scratch + 2 * MAX_MBLOCKS
-    gidx = tl.full((), 0, tl.int32)
-    for le in range(L):
-        e_start = tl.load(expert_offsets + le)
-        row_count = tl.load(expert_counts + le)
-        n_groups = tl.cdiv(row_count, 256).to(tl.int32)
-        for grp in range(0, n_groups):
-            rem = row_count - grp.to(tl.int64) * 256
-            rows = tl.minimum(rem, 256)
-            tl.store(task_expert + gidx, le.to(tl.int64))
-            tl.store(task_row_start + gidx, e_start + grp.to(tl.int64) * 256)
-            tl.store(task_rows + gidx, rows)
-            gidx += 1
-
-    out_counts = tl.load(
-        count_ptr + RANK * E + eb,
-        mask=eb < E,
-        other=0,
-    )
-    tl.store(send_counts + eb, out_counts, mask=eb < E)
-    out32 = tl.where(eb < E, out_counts, 0).to(tl.int32)
-    out_off = (_scan_any(out32).to(tl.int64) - out_counts)
-    tl.store(bucket_offsets + eb, out_off, mask=eb < E)
-
-
-@triton.jit
-def _fused_route_tables(
-    count_matrix,
-    all_bucket_offsets,
-    send_dest_offsets,
-    pipe_flags,
-    epoch,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    L: tl.constexpr,
-    TABLE_SRC_READY_BASE: tl.constexpr,
-    TABLE_DST_READY_BASE: tl.constexpr,
-    pid,
-    GRID: tl.constexpr,
-    STRIDE: tl.constexpr,
-    NWORKERS: tl.constexpr,
-):
-    """Build per-source/per-destination heavy routing tables in parallel."""
-    E: tl.constexpr = P * L
-    count_ptr = count_matrix
-    if pid < NWORKERS:
-        for task in range(pid, 2 * P, NWORKERS):
-            if task < P:
-                src_i = task
-                acc2 = tl.full((), 0, tl.int64)
-                for dst_i in range(P):
-                    for le_i in range(L):
-                        b_i = dst_i * L + le_i
-                        c_i = tl.load(count_ptr + (src_i * P + dst_i) * L + le_i)
-                        tl.store(all_bucket_offsets + src_i * E + b_i, acc2)
-                        acc2 += c_i
-                sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                _signal_epoch_set(
-                    pipe_flags, TABLE_SRC_READY_BASE + src_i, epoch,
-                    RANK, STRIDE,
-                )
-            else:
-                dst_i2 = task - P
-                e_off = tl.full((), 0, tl.int64)
-                for le_i2 in range(L):
-                    prefix_src = tl.full((), 0, tl.int64)
-                    for src_i2 in range(P):
-                        c_i2 = tl.load(count_ptr + (src_i2 * P + dst_i2) * L + le_i2)
-                        if src_i2 < RANK:
-                            prefix_src += c_i2
-                    tl.store(
-                        send_dest_offsets + dst_i2 * L + le_i2,
-                        e_off + prefix_src,
-                    )
-                    for src_i3 in range(P):
-                        e_off += tl.load(count_ptr + (src_i3 * P + dst_i2) * L + le_i2)
-                sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                _signal_epoch_set(
-                    pipe_flags, TABLE_DST_READY_BASE + dst_i2, epoch,
-                    RANK, STRIDE,
-                )
-
-
-@triton.jit
-def _fused_route_scatter(
-    topk_idx,
-    bucket_offsets,
-    send_counts,
-    scatter_map,
-    route_pos,
-    bucket_routes,
-    pipe_flags,
-    epoch,
-    num_slots,
-    pid,
-    GRID: tl.constexpr,
-    RANK: tl.constexpr,
-    E: tl.constexpr,
-    SCATTER_READY_BASE: tl.constexpr,
-    META_SLOT: tl.constexpr,
-    STRIDE: tl.constexpr,
-    INCLUDE_AIV0: tl.constexpr,
-    INCLUDE_AIV1: tl.constexpr,
-    AIV0_START: tl.constexpr,
-    AIV1_START: tl.constexpr,
-    NWORKERS: tl.constexpr,
-):
-    """AscendC RouteOwnedExperts-style stable route compaction.
-
-    The global expert range is partitioned into contiguous ownership blocks,
-    one per configured vector worker.  Each owner scans ``topk_idx`` once per
-    owned expert in 64-lane vector blocks, packs the match mask into a 64-bit
-    word, and emits only the matched flat route ids in ascending slot order.
-    Inactive workers return immediately; active worker ids are contiguous
-    ``0..NWORKERS-1`` so all experts are owned exactly once.
-    """
-    GRID_BLOCKS: tl.constexpr = GRID // 2
-    blk = pid // 2
-    sub = pid & 1
-    active, wid = _worker_index(
-        blk, sub, GRID_BLOCKS,
-        INCLUDE_AIV0, INCLUDE_AIV1, AIV0_START, AIV1_START,
-    )
-    if active:
-        each = E // NWORKERS
-        extra = E % NWORKERS
-        first = wid * each + tl.where(wid < extra, wid, extra)
-        owned = each + tl.where(wid < extra, 1, 0)
-        # Acquire the leader-written bucket offsets / counts before reading them.
-        meta_tok = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
-        chain = dl.consume_token(tl.full((), 0, tl.int32), meta_tok)
-        b_offs = dl.consume_token(bucket_offsets, chain)
-        s_cnts = dl.consume_token(send_counts, chain)
-        # Pack four 64-lane chunks (256 slots) per vector load/reduction.  The
-        # four 64-bit masks are split in registers and emitted in ascending slot
-        # order, preserving the exact stable compaction order of the scalar scan.
-        BLOCK: tl.constexpr = 256
-        offs_1d = tl.arange(0, BLOCK)
-        bit_vals = tl.full((64,), 1, tl.int64) << tl.arange(0, 64).to(tl.int64)
-        for oe_i in range(0, owned):
-            expert = first + oe_i
-            base = tl.load(b_offs + expert).to(tl.int64)
-            count = tl.load(s_cnts + expert).to(tl.int64)
-            if count > 0:
-                run_e = tl.full((), 0, tl.int64)
-                for start in range(0, num_slots, BLOCK):
-                    idx = start + offs_1d
-                    valid = idx < num_slots
-                    ids = tl.load(topk_idx + idx, mask=valid, other=-1).to(tl.int32)
-                    match = valid & (ids == expert)
-                    m4 = tl.reshape(match, (4, 64))
-                    masks = tl.sum(tl.where(m4, bit_vals[None, :], 0), axis=1)
-                    ev, od = tl.split(tl.reshape(masks, (2, 2)))
-                    m0, m2 = tl.split(ev)
-                    m1, m3 = tl.split(od)
-                    s0 = start.to(tl.int64)
-                    run_e = _emit_route_mask(
-                        m0, base, run_e, s0, scatter_map, route_pos, bucket_routes
-                    )
-                    run_e = _emit_route_mask(
-                        m1, base, run_e, s0 + 64, scatter_map, route_pos, bucket_routes
-                    )
-                    run_e = _emit_route_mask(
-                        m2, base, run_e, s0 + 128, scatter_map, route_pos, bucket_routes
-                    )
-                    run_e = _emit_route_mask(
-                        m3, base, run_e, s0 + 192, scatter_map, route_pos, bucket_routes
-                    )
-            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-            _signal_epoch_set(
-                pipe_flags, SCATTER_READY_BASE + expert, epoch, RANK, STRIDE
-            )
-
-
-# ---------------------------------------------------------------------------
-# P4/P5: Pack and DispatchSend
-# ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _fused_pack_task(
-    task,
-    x,
-    x_sf,
-    topk_weights,
-    bucket_routes,
-    send_counts,
-    bucket_offsets,
-    source_offsets,
-    recv_x,
-    recv_sf,
-    recv_w,
-    packed_x,
-    packed_sf,
-    packed_w,
-    pipe_flags,
-    epoch,
-    H,
-    K: tl.constexpr,
-    TOPK_WEIGHTS_TYPE: tl.constexpr,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    L: tl.constexpr,
-    PACK_READY_BASE: tl.constexpr,
-    SCATTER_READY_BASE: tl.constexpr,
-    PACK_H_TILES: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-):
-    """Pack one (bucket, hidden-tile) task and publish its ready epoch."""
-    BM: tl.constexpr = 16
-    BH: tl.constexpr = 1024
-    G: tl.constexpr = BH // 32
-    E: tl.constexpr = P * L
-    sf_total = H // 32
-    total_tasks = E * PACK_H_TILES
-    r_offs = tl.arange(0, BM)
-    c_offs = tl.arange(0, BH)
-    g_offs = tl.arange(0, G)
-    b = task // PACK_H_TILES
-    ht = task % PACK_H_TILES
-    tok_scatter = _wait_epoch(
-        pipe_flags + (SCATTER_READY_BASE + b) * SIGNAL_STRIDE_C, epoch
-    )
-    scatter_chain = dl.consume_token(tl.full((), 0, tl.int32), tok_scatter)
-    br = dl.consume_token(bucket_routes, scatter_chain)
-    count = tl.load(send_counts + b).to(tl.int32)
-    base = tl.load(bucket_offsets + b).to(tl.int64)
-    dst = b // L
-    le = b - dst * L
-    self_dst = dst == RANK
-    dst_base = tl.load(source_offsets + le * P + RANK).to(tl.int64)
-    cols = ht * BH + c_offs
-    cmask = cols < H
-    sf_cols = ht * G + g_offs
-    sf_h_mask = sf_cols < sf_total
-    for r0 in range(0, count, BM):
-        rows = base + r0 + r_offs
-        rmask = (r0 + r_offs) < count
-        slot = tl.load(br + rows, mask=rmask, other=0).to(tl.int64)
-        token = slot // K
-        rows64 = rows.to(tl.int64)
-        self_rows = dst_base + (r0 + r_offs).to(tl.int64)
-        mask = rmask[:, None] & cmask[None, :]
-        values = tl.load(
-            x + token[:, None] * H + cols[None, :],
-            mask=mask,
-            other=0.0,
-        )
-        sf_mask = rmask[:, None] & sf_h_mask[None, :]
-        sf_values = tl.load(
-            x_sf + token[:, None] * sf_total + sf_cols[None, :],
-            mask=sf_mask,
-            other=0,
-        )
-        if self_dst:
-            tl.store(
-                recv_x + self_rows[:, None] * H + cols[None, :],
-                values,
-                mask=mask,
-            )
-            tl.store(
-                recv_sf + self_rows[:, None] * sf_total + sf_cols[None, :],
-                sf_values,
-                mask=sf_mask,
-            )
-            if TOPK_WEIGHTS_TYPE == 1:
-                if ht == 0:
-                    w = tl.load(
-                        topk_weights + slot, mask=rmask, other=0.0
-                    ).to(tl.float32)
-                    tl.store(recv_w + self_rows, w, mask=rmask)
-        else:
-            tl.store(
-                packed_x + rows64[:, None] * H + cols[None, :],
-                values,
-                mask=mask,
-            )
-            tl.store(
-                packed_sf + rows64[:, None] * sf_total + sf_cols[None, :],
-                sf_values,
-                mask=sf_mask,
-            )
-            if TOPK_WEIGHTS_TYPE == 1:
-                if ht == 0:
-                    w = tl.load(
-                        topk_weights + slot, mask=rmask, other=0.0
-                    ).to(tl.float32)
-                    tl.store(packed_w + rows64, w, mask=rmask)
-    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-    _signal_epoch_set(
-        pipe_flags,
-        PACK_READY_BASE + b * PACK_H_TILES + ht,
-        epoch,
-        RANK,
-        SIGNAL_STRIDE_C,
-    )
-
-
-@triton.jit
-def _fused_pack_ready_tiles(
-    x,
-    x_sf,
-    topk_weights,
-    bucket_routes,
-    send_counts,
-    bucket_offsets,
-    source_offsets,
-    recv_x,
-    recv_sf,
-    recv_w,
-    packed_x,
-    packed_sf,
-    packed_w,
-    pipe_flags,
-    epoch,
-    H,
-    K: tl.constexpr,
-    TOPK_WEIGHTS_TYPE: tl.constexpr,
-    pid,
-    GRID: tl.constexpr,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    L: tl.constexpr,
-    PACK_READY_BASE: tl.constexpr,
-    SCATTER_READY_BASE: tl.constexpr,
-    PACK_H_TILES: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-    INCLUDE_AIV0: tl.constexpr,
-    INCLUDE_AIV1: tl.constexpr,
-    AIV0_START: tl.constexpr,
-    AIV1_START: tl.constexpr,
-    NWORKERS: tl.constexpr,
-):
-    """Pack (dst, local_expert, hidden-tile) slices across configured workers.
-
-    By default AIV1 blocks that own DispatchSend stay idle from Pack so they
-    can start streaming UDMA as soon as each bucket's Pack tiles become ready;
-    the remaining configured vector workers compactly absorb all Pack tasks.
-    """
-    E: tl.constexpr = P * L
-    total_tasks = E * PACK_H_TILES
-    GRID_BLOCKS: tl.constexpr = GRID // 2
-    blk_p = pid // 2
-    sub_p = pid & 1
-    active, active_w = _worker_index(
-        blk_p, sub_p, GRID_BLOCKS,
-        INCLUDE_AIV0, INCLUDE_AIV1, AIV0_START, AIV1_START,
-    )
-    if active:
-        for task in range(active_w, total_tasks, NWORKERS):
-            _fused_pack_task(
-                task, x, x_sf, topk_weights, bucket_routes, send_counts,
-                bucket_offsets, source_offsets, recv_x, recv_sf, recv_w,
-                packed_x, packed_sf, packed_w, pipe_flags, epoch, H,
-                K, TOPK_WEIGHTS_TYPE, RANK, P, L,
-                PACK_READY_BASE, SCATTER_READY_BASE, PACK_H_TILES,
-                SIGNAL_STRIDE_C,
-            )
-
-
-@triton.jit
-def _fused_dispatch_send(
-    packed_x,
-    packed_sf,
-    packed_w,
-    recv_x,
-    recv_sf,
-    recv_w,
-    send_counts,
-    bucket_offsets,
-    send_dest_offsets,
-    pipe_flags,
-    flags,
-    epoch,
-    H,
-    B,
-    pid,
-    GRID: tl.constexpr,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    L: tl.constexpr,
-    K: tl.constexpr,
-    TOPK_WEIGHTS_TYPE: tl.constexpr,
-    FLAG_BASE: tl.constexpr,
-    P0_BASE: tl.constexpr,
-    DISP_CV_BASE: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-    LOCAL_DISPATCH_SLOT: tl.constexpr,
-    META_SLOT: tl.constexpr,
-    PACK_READY_BASE: tl.constexpr,
-    PACK_H_TILES: tl.constexpr,
-    TABLE_DST_READY_BASE: tl.constexpr,
-    MAX_X_ELEMS: tl.constexpr,
-    MAX_SF_ELEMS: tl.constexpr,
-    MAX_W_ELEMS: tl.constexpr,
-):
-    """AIV1 peer-owner DispatchSend aligned with AscendC TryDispatch.
-
-    For each destination, wait for its phase0 start / destination table once,
-    then stream each local-expert bucket as soon as its hidden Pack tiles are
-    published.  Rows are cut at communication CV boundaries (``COMM_CV_ROWS``
-    = 256 rows in the source rank's outgoing row layout): after a full CV has
-    been submitted and its UDMA writes quieted, the sender publishes
-    ``dispRdy[src][cv] = epoch`` to the destination.  The destination Cube
-    waits only the CVs covering each M256 GMM1 group's remote rows instead of
-    waiting for the entire peer Dispatch.
-    """
-    CV_ROWS: tl.constexpr = 256
-    sf_cols = H // 32
-    max_cv = tl.cdiv(B * K, CV_ROWS).to(tl.int32)
-    recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
-    packed_x_u8 = packed_x.to(tl.pointer_type(tl.uint8))
-    for dst in range(pid, P, GRID):
-        chain = tl.full((), 0, tl.int32)
-        peer_base = tl.full((), 0, tl.int64)
-        cv_count = tl.full((), 0, tl.int32)
-        published_cv = tl.full((), 0, tl.int32)
-        tok_meta = _wait_epoch(
-            pipe_flags + META_SLOT * SIGNAL_STRIDE_C, epoch
-        )
-        chain = dl.consume_token(chain, tok_meta)
-        if dst != RANK:
-            # Wait for dst's phase0 start publication: it certifies that dst
-            # has reset its receive flags and can accept this epoch's data.
-            tok_p0 = _wait_epoch(
-                flags + (P0_BASE + dst) * SIGNAL_STRIDE_C, epoch
-            )
-            chain = dl.consume_token(chain, tok_p0)
-            tok_table = _wait_epoch(
-                pipe_flags
-                + (TABLE_DST_READY_BASE + dst) * SIGNAL_STRIDE_C,
-                epoch,
-            )
-            chain = dl.consume_token(chain, tok_table)
-            s_cnt_peer = dl.consume_token(send_counts, chain)
-            b_off_peer = dl.consume_token(bucket_offsets, chain)
-            s_dst_peer = dl.consume_token(send_dest_offsets, chain)
-            peer_base = tl.load(b_off_peer + dst * L).to(tl.int64)
-            peer_rows = tl.full((), 0, tl.int64)
-            for le_total in range(L):
-                peer_rows += tl.load(s_cnt_peer + dst * L + le_total)
-            cv_count = tl.cdiv(peer_rows, CV_ROWS).to(tl.int32)
-        for le in range(L):
-            b = dst * L + le
-            for ht in range(PACK_H_TILES):
-                tok_pack = _wait_epoch(
-                    pipe_flags
-                    + (PACK_READY_BASE + b * PACK_H_TILES + ht)
-                    * SIGNAL_STRIDE_C,
-                    epoch,
-                )
-                chain = dl.consume_token(chain, tok_pack)
-            p_x_u8 = dl.consume_token(packed_x_u8, chain)
-            p_sf = dl.consume_token(packed_sf, chain)
-            p_w = dl.consume_token(packed_w, chain)
-            s_cnt = dl.consume_token(send_counts, chain)
-            b_off = dl.consume_token(bucket_offsets, chain)
-            s_dst = dl.consume_token(send_dest_offsets, chain)
-            if dst != RANK:
-                count = tl.load(s_cnt + b).to(tl.int64)
-                if count > 0:
-                    src_row = tl.load(b_off + b).to(tl.int64)
-                    dst_row = tl.load(s_dst + b).to(tl.int64)
-                    rel_start = src_row - peer_base
-                    rel_end = rel_start + count
-                    cv_first = (rel_start // CV_ROWS).to(tl.int32)
-                    cv_last = ((rel_end - 1) // CV_ROWS).to(tl.int32)
-                    for cv in range(cv_first, cv_last + 1):
-                        cv_lo = cv.to(tl.int64) * CV_ROWS
-                        cv_hi = cv_lo + CV_ROWS
-                        row_lo = tl.maximum(rel_start, cv_lo)
-                        row_hi = tl.minimum(rel_end, cv_hi)
-                        nrows = (row_hi - row_lo).to(tl.int64)
-                        if nrows > 0:
-                            local_r = row_lo - rel_start
-                            src_chunk = src_row + local_r
-                            dst_chunk = dst_row + local_r
-                            elem_x = nrows * H
-                            for off in range(0, elem_x, MAX_X_ELEMS):
-                                n = tl.minimum(elem_x - off, MAX_X_ELEMS)
-                                sh.putmem_nbi_lowlevel(
-                                    recv_x_u8 + dst_chunk * H + off,
-                                    p_x_u8 + src_chunk * H + off,
-                                    n.to(tl.int32),
-                                    dst,
-                                    transport=sh.ACLSHMEM_TRANSPORT_UDMA,
-                                )
-                            elem_sf = nrows * sf_cols
-                            for off in range(0, elem_sf, MAX_SF_ELEMS):
-                                n = tl.minimum(elem_sf - off, MAX_SF_ELEMS)
-                                sh.putmem_nbi_lowlevel(
-                                    recv_sf + dst_chunk * sf_cols + off,
-                                    p_sf + src_chunk * sf_cols + off,
-                                    n.to(tl.int32),
-                                    dst,
-                                    transport=sh.ACLSHMEM_TRANSPORT_UDMA,
-                                )
-                            if TOPK_WEIGHTS_TYPE == 1:
-                                for off in range(0, nrows, MAX_W_ELEMS):
-                                    n = tl.minimum(nrows - off, MAX_W_ELEMS)
-                                    sh.putmem_nbi_lowlevel(
-                                        recv_w + dst_chunk + off,
-                                        p_w + src_chunk + off,
-                                        (n * 4).to(tl.int32),
-                                        dst,
-                                        transport=sh.ACLSHMEM_TRANSPORT_UDMA,
-                                    )
-                        if row_hi == cv_hi:
-                            # Full CV submitted: make its payload visible, then
-                            # publish dispRdy[src][cv] to dst.
-                            sh.quiet_lowlevel(
-                                dst, transport=sh.ACLSHMEM_TRANSPORT_UDMA
-                            )
-                            if cv >= published_cv:
-                                dl.notify(
-                                    flags
-                                    + (
-                                        DISP_CV_BASE
-                                        + RANK * max_cv
-                                        + cv
-                                    )
-                                    * SIGNAL_STRIDE_C,
-                                    dst,
-                                    signal=epoch,
-                                    sig_op="set",
-                                )
-                                published_cv = cv + 1
-        if dst != RANK:
-            sh.quiet_lowlevel(dst, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
-            if published_cv < cv_count:
-                for cv in range(published_cv, cv_count):
-                    dl.notify(
-                        flags
-                        + (DISP_CV_BASE + RANK * max_cv + cv)
-                        * SIGNAL_STRIDE_C,
-                        dst,
-                        signal=epoch,
-                        sig_op="set",
-                    )
-            # Legacy per-peer stage epoch remains the final DispatchDone event.
-            dl.notify(
-                flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
-                dst,
-                signal=epoch,
-                sig_op="set",
-            )
-        else:
-            # Self rows were written directly into recv_* by Pack.
-            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-            sh.signal_op(
-                pipe_flags + LOCAL_DISPATCH_SLOT * SIGNAL_STRIDE_C,
-                epoch.to(tl.int32),
-                sh.ACLSHMEM_SIGNAL_SET,
-                RANK,
-            )
-
-
-# ---------------------------------------------------------------------------
-# P6/P7 shared & routed GMM1 Cube + activation epilogues (routed double-buffered UB)
-# ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _gated_gmm1_accumulate(
-    x_ptr,
-    x_sf_ptr,
-    w_ptr,
-    w_sf_ptr,
-    row_ids,
-    row_mask,
-    offs_n,
-    n_mask,
-    I_DIM,
-    H,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    """Dual gate/up dot_scaled K-loop sharing the activation tile and scale."""
-    KG: tl.constexpr = BK // 32
-    k_blocks = H // 32
-    k_iters = H // BK
-    two_i = 2 * I_DIM
-    offs_k = tl.arange(0, BK)
-    offs_kb = tl.arange(0, KG)
-    rows64 = row_ids.to(tl.int64)
-    acc_gate = tl.zeros((BM, BN), dtype=tl.float32)
-    acc_up = tl.zeros((BM, BN), dtype=tl.float32)
-    for kk in range(0, k_iters):
-        k_ofs = kk * BK
-        kb = kk * KG + offs_kb
-        x_tile = tl.load(
-            x_ptr + rows64[:, None] * H + (k_ofs + offs_k)[None, :],
-            mask=row_mask[:, None],
-            other=0.0,
-        )
-        wg_tile = tl.load(
-            w_ptr + (k_ofs + offs_k)[:, None] * two_i + offs_n[None, :],
-            mask=n_mask[None, :],
-            other=0.0,
-        )
-        wu_tile = tl.load(
-            w_ptr
-            + (k_ofs + offs_k)[:, None] * two_i
-            + (I_DIM + offs_n)[None, :],
-            mask=n_mask[None, :],
-            other=0.0,
-        )
-        xs_tile = tl.load(
-            x_sf_ptr + rows64[:, None] * k_blocks + kb[None, :],
-            mask=row_mask[:, None],
-            other=0,
-        )
-        wsg_tile = tl.load(
-            w_sf_ptr + offs_n[:, None] * k_blocks + kb[None, :],
-            mask=n_mask[:, None],
-            other=0,
-        )
-        wsu_tile = tl.load(
-            w_sf_ptr + (I_DIM + offs_n)[:, None] * k_blocks + kb[None, :],
-            mask=n_mask[:, None],
-            other=0,
-        )
-        ext.compile_hint(x_tile, "dot_pad_only_k")
-        acc_gate = tl.dot_scaled(
-            x_tile, xs_tile, "e4m3",
-            wg_tile, wsg_tile, "e4m3", acc=acc_gate,
-        )
-        acc_up = tl.dot_scaled(
-            x_tile, xs_tile, "e4m3",
-            wu_tile, wsu_tile, "e4m3", acc=acc_up,
-        )
-    return acc_gate, acc_up
-
-
-@triton.jit
-def _fused_shared_gmm1_cube(
-    x_rows,
-    x_sfs,
-    sw1_data,
-    sw1_scale,
-    B,
-    H,
-    I_S,
-    S,
-    pid,
-    GRID: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    TILE_BK: tl.constexpr,
-    SHARED_UB_READY_EVENT: tl.constexpr,
-    SHARED_UB_FREE_EVENT: tl.constexpr,
-    shared_ub_gate,
-    shared_ub_up,
-):
-    """Shared GMM1 with AscendC SharedTaskAt ownership.
-
-    Logical tasks follow ``group = M256`` / ``tile = N256``; each logical
-    task is executed by up to two M128 slices and two N128 physical subtiles.
-    Completion/activation counters are per M256 group.
-    """
-    GROUP_M: tl.constexpr = 256
-    BMS: tl.constexpr = 128
-    BNS: tl.constexpr = TILE_BN
-    BKS: tl.constexpr = TILE_BK
-    k_blocks_s = H // 32
-    n_groups = tl.cdiv(B, GROUP_M).to(tl.int32)
-    n_g1_tiles = tl.cdiv(I_S, 256).to(tl.int32)
-    residue = tl.full((), GRID - 1, tl.int32) - pid.to(tl.int32)
-    offs_n_s_base = tl.arange(0, BNS)
-    offs_m_s_base = tl.arange(0, BMS)
-    two_i_s = 2 * I_S
-    tiles_done_s = tl.full((), 0, tl.int32)
-    for s in range(S):
-        s64 = s.to(tl.int64)
-        w_s = sw1_data + s64 * H * two_i_s
-        ws_s = sw1_scale + s64 * two_i_s * k_blocks_s
-        for group in range(0, n_groups):
-            rows_grp = tl.minimum(B - group * GROUP_M, GROUP_M)
-            slice_count = tl.cdiv(rows_grp, BMS).to(tl.int32)
-            base_tile = group * n_g1_tiles
-            first_tile = ((residue + GRID - (base_tile % GRID)) % GRID).to(tl.int32)
-            for tile in range(first_tile, n_g1_tiles, GRID):
-                n_base = tile * 256
-                nsub_count = tl.minimum(tl.cdiv(I_S - n_base, 128), 2).to(tl.int32)
-                for sl in range(0, slice_count):
-                    row_start = group * GROUP_M + sl * BMS
-                    offs_m = row_start + offs_m_s_base
-                    m_mask = offs_m < B
-                    for ns in range(0, nsub_count):
-                        offs_n = n_base + ns * 128 + offs_n_s_base
-                        n_mask = offs_n < I_S
-                        acc_gate, acc_up = _gated_gmm1_accumulate(
-                            x_rows, x_sfs, w_s, ws_s,
-                            offs_m, m_mask, offs_n, n_mask,
-                            I_S, H, BMS, BNS, BKS,
-                        )
-                        if tiles_done_s > 0:
-                            ext.sync_block_wait(
-                                "vector", "cube", SHARED_UB_FREE_EVENT,
-                                ext.PIPE.PIPE_MTE3, ext.PIPE.PIPE_FIX,
-                            )
-                        _fixpipe_f322bf16(
-                            acc_gate, shared_ub_gate,
-                            dual_dst_mode=ext.FixpipeDualDstMode.ROW_SPLIT,
-                        )
-                        _fixpipe_f322bf16(
-                            acc_up, shared_ub_up,
-                            dual_dst_mode=ext.FixpipeDualDstMode.ROW_SPLIT,
-                        )
-                        ext.sync_block_set(
-                            "cube", "vector", SHARED_UB_READY_EVENT,
-                            ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_V,
-                        )
-                        tiles_done_s += 1
-
-
-@triton.jit
-def _fused_shared_gmm1_epilogue(
-    shared_act_fp8,
-    shared_act_sf,
-    pipe_flags,
-    limit,
-    B,
-    I_S,
-    S,
-    pid,
-    GRID: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    RANK: tl.constexpr,
-    STRIDE: tl.constexpr,
-    SHARED_BASE: tl.constexpr,
-    SHARED_RELAY_BASE: tl.constexpr,
-    RELAY_SLOTS: tl.constexpr,
-    SHARED_UB_READY_EVENT: tl.constexpr,
-    SHARED_UB_FREE_EVENT: tl.constexpr,
-    shared_ub_gate,
-    shared_ub_up,
-):
-    """Shared GMM1 activation matching SharedTaskAt (group/tile/slice).
-
-    Each logical task is an M128 slice over N256 projection columns, executed
-    as two N128 physical UB subtiles.  The per-group activation counter is
-    incremented once per completed M128 slice (matching AscendC
-    ``sharedActivationDone[group]``).
-    """
-    GROUP_M: tl.constexpr = 256
-    BMS: tl.constexpr = 128
-    BNS: tl.constexpr = TILE_BN
-    NGS: tl.constexpr = TILE_BN // 32
-    SHARED_HALF_M: tl.constexpr = 64
-    SHARED_VEC_ROWS: tl.constexpr = 16
-    n_groups = tl.cdiv(B, GROUP_M).to(tl.int32)
-    n_g1_tiles = tl.cdiv(I_S, 256).to(tl.int32)
-    residue = tl.full((), GRID - 1, tl.int32) - pid.to(tl.int32)
-    pad_blocks = ((I_S + 63) // 64) * 2
-    pad_k = pad_blocks * 32
-    offs_n_s_base = tl.arange(0, BNS)
-    offs_gp_s = tl.arange(0, NGS)
-    relay_seq_s = tl.full((), 0, tl.int32)
-    done_ptr_s = pipe_flags + (SHARED_RELAY_BASE + pid) * STRIDE
-    ack_ptr_s = pipe_flags + (SHARED_RELAY_BASE + RELAY_SLOTS // 2 + pid) * STRIDE
-    for s in range(S):
-        s64 = s.to(tl.int64)
-        for group in range(0, n_groups):
-            rows_grp = tl.minimum(B - group * GROUP_M, GROUP_M)
-            slice_count = tl.cdiv(rows_grp, BMS).to(tl.int32)
-            base_tile = group * n_g1_tiles
-            first_tile = ((residue + GRID - (base_tile % GRID)) % GRID).to(tl.int32)
-            for tile in range(first_tile, n_g1_tiles, GRID):
-                n_base = tile * 256
-                nsub_count = tl.minimum(tl.cdiv(I_S - n_base, 128), 2).to(tl.int32)
-                for sl in range(0, slice_count):
-                    row_start_s = group * GROUP_M + sl * BMS
-                    for ns in range(0, nsub_count):
-                        ext.sync_block_wait(
-                            "cube", "vector", SHARED_UB_READY_EVENT,
-                            ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_V,
-                        )
-                        sub = ext.sub_vec_id()
-                        relay_seq_s += 1
-                        col_base = n_base + ns * 128
-                        offs_n = col_base + offs_n_s_base
-                        cmask = offs_n < I_S
-                        col_pad_mask = offs_n < pad_k
-                        for row_chunk in tl.static_range(
-                            0, SHARED_HALF_M, SHARED_VEC_ROWS
-                        ):
-                            act = bl.to_tensor(
-                                shared_ub_gate.subview(
-                                    [row_chunk, 0],
-                                    [SHARED_VEC_ROWS, BNS],
-                                    [1, 1],
-                                ),
-                                writable=False,
-                            )
-                            lin = bl.to_tensor(
-                                shared_ub_up.subview(
-                                    [row_chunk, 0],
-                                    [SHARED_VEC_ROWS, BNS],
-                                    [1, 1],
-                                ),
-                                writable=False,
-                            )
-                            gate = act.to(tl.float32)
-                            up = lin.to(tl.float32)
-                            a = _clamped_swiglu(gate, up, limit)
-                            a = tl.where(cmask[None, :], a, 0.0)
-                            a = a.to(tl.bfloat16).to(tl.float32)
-                            q, sf = _mxfp8_quantize_rows(a, SHARED_VEC_ROWS, BNS)
-                            rows = (
-                                row_start_s + sub * SHARED_HALF_M + row_chunk
-                                + tl.arange(0, SHARED_VEC_ROWS)
-                            )
-                            rmask = rows < B
-                            out_rows = s64 * B + rows.to(tl.int64)
-                            tl.store(
-                                shared_act_fp8
-                                + out_rows[:, None] * pad_k + offs_n[None, :],
-                                q.to(shared_act_fp8.dtype.element_ty),
-                                mask=rmask[:, None] & col_pad_mask[None, :],
-                            )
-                            gcols = (col_base // 32) + offs_gp_s
-                            tl.store(
-                                shared_act_sf
-                                + out_rows[:, None] * pad_blocks + gcols[None, :],
-                                sf,
-                                mask=rmask[:, None] & (gcols[None, :] < pad_blocks),
-                            )
-                        if sub == 0:
-                            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                            tok = _wait_epoch(done_ptr_s, relay_seq_s)
-                            pf = dl.consume_token(pipe_flags, tok)
-                            if ns == nsub_count - 1:
-                                sh.signal_op(
-                                    pf + (SHARED_BASE + s * n_groups + group) * STRIDE,
-                                    1,
-                                    sh.ACLSHMEM_SIGNAL_ADD,
-                                    RANK,
-                                )
-                            sh.signal_op(
-                                ack_ptr_s,
-                                relay_seq_s,
-                                sh.ACLSHMEM_SIGNAL_SET,
-                                RANK,
-                            )
-                        else:
-                            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                            sh.signal_op(
-                                done_ptr_s,
-                                relay_seq_s,
-                                sh.ACLSHMEM_SIGNAL_SET,
-                                RANK,
-                            )
-                            tok_ack = _wait_epoch(ack_ptr_s, relay_seq_s)
-                            done_ptr_s = dl.consume_token(done_ptr_s, tok_ack)
-                        ext.sync_block_set(
-                            "vector", "cube", SHARED_UB_FREE_EVENT,
-                            ext.PIPE.PIPE_MTE3, ext.PIPE.PIPE_FIX,
-                        )
-
-
-@triton.jit
-def _fused_routed_cube_schedule(
-    recv_x,
-    recv_sf,
-    w1_data,
-    w1_scale,
-    w2_data,
-    w2_scale,
-    gmm2_out,
-    act,
-    act_sf,
-    group_offsets,
-    task_table,
-    recv_counts,
-    source_offsets,
-    all_bucket_offsets,
-    pipe_flags,
-    flags,
-    max_cv,
-    epoch,
-    H,
-    I_R,
-    pid,
-    GRID: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    TILE_BK_G1: tl.constexpr,
-    TILE_BK_G2: tl.constexpr,
-    L: tl.constexpr,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    STRIDE: tl.constexpr,
-    FLAG_DISPATCH: tl.constexpr,
-    DISP_CV_BASE: tl.constexpr,
-    LOCAL_DISPATCH_SLOT: tl.constexpr,
-    META_SLOT: tl.constexpr,
-    TABLE_SRC_READY_BASE: tl.constexpr,
-    UB_READY_EVENT: tl.constexpr,
-    UB_FREE_EVENT: tl.constexpr,
-    G2_EVENT: tl.constexpr,
-    ROW_STRIDE: tl.constexpr,
-    MAX_MBLOCKS: tl.constexpr,
-    ub_gate0,
-    ub_up0,
-    ub_gate1,
-    ub_up1,
-    ts_row,
-    TIMING: tl.constexpr,
-):
-    """AIC unified routed compute schedule (AscendC `RunCubeAndPrologue`).
-
-    The global task order is the routed compute-batch sequence: GMM1 runs one
-    M256 group ahead of GMM2, so activation of an earlier group overlaps the
-    GMM2 of the group before it.  Ownership follows AscendC
-    ``FirstOwnedGroupTile``: GMM1 walks the reversed core residue and GMM2 the
-    forward residue, both phase-rotated by the global group index.
-    """
-    BM1: tl.constexpr = 128
-    BN1: tl.constexpr = TILE_BN
-    BM2: tl.constexpr = 128
-    BN2: tl.constexpr = 256
-    SLOTS: tl.constexpr = 2
-    GROUP_M: tl.constexpr = 256
-    # Routed GMM1 uses one physical N tile per logical task (N128 at the
-    # baseline, N256 when blocks are enlarged); routed GMM2 keeps the M256
-    # group fixed and splits its logical N256 into 256/TILE_BN physical tiles.
-    G1_LOGICAL_N: tl.constexpr = TILE_BN
-    G2_LOGICAL_N: tl.constexpr = 256
-    G1_NSUB: tl.constexpr = 1
-    G2_NSUB: tl.constexpr = G2_LOGICAL_N // BN2
-    KG2: tl.constexpr = TILE_BK_G2 // 32
-
-    if TIMING:
-        _fused_cube_phase_stamp(ts_row, 21)
-    chain4 = tl.full((), 0, tl.int32)
-    # Self rows are ready once the local Dispatch owner has drained Pack and
-    # published the local dispatch slot.  Remote rows are checked per M256
-    # group against per-peer per-CV dispRdy slots inside the group loop,
-    # matching AscendC AreGroupInputsReady/GatherInput gate granularity.
-    token4_local = _wait_epoch(
-        pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE, epoch
-    )
-    chain4 = dl.consume_token(chain4, token4_local)
-    # AcquireRouteSummary + source table epochs: all metadata/table pointers
-    # are attached to the acquire chain before any scalar/vector read.
-    tok_meta4 = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
-    chain4 = dl.consume_token(chain4, tok_meta4)
-    for src_tbl in range(P):
-        tok_tbl = _wait_epoch(
-            pipe_flags + (TABLE_SRC_READY_BASE + src_tbl) * STRIDE,
-            epoch,
-        )
-        chain4 = dl.consume_token(chain4, tok_tbl)
-    recv_counts = dl.consume_token(recv_counts, chain4)
-    source_offsets = dl.consume_token(source_offsets, chain4)
-    all_bucket_offsets = dl.consume_token(all_bucket_offsets, chain4)
-    group_offsets = dl.consume_token(group_offsets, chain4)
-    task_table = dl.consume_token(task_table, chain4)
-    recv_x_u8 = recv_x.to(tl.pointer_type(tl.uint8))
-    E_TOT: tl.constexpr = P * L
-    if TIMING:
-        _fused_cube_phase_stamp(ts_row, 22)
-
-    task_expert = task_table
-    task_row_start = task_table + MAX_MBLOCKS
-    task_rows = task_table + 2 * MAX_MBLOCKS
-    num_groups = tl.load(group_offsets + L).to(tl.int32)
-    n_tiles_g1 = tl.cdiv(I_R, G1_LOGICAL_N).to(tl.int32)
-    n_tiles_g2 = tl.cdiv(H, G2_LOGICAL_N).to(tl.int32)
-    k_blocks_g1 = H // 32
-    i_blocks = I_R // 32
-    total_steps = 2 * num_groups
-    g1_tiles_done = tl.full((), 0, tl.int32)
-    offs_k2 = tl.arange(0, TILE_BK_G2)
-    offs_kb2 = tl.arange(0, KG2)
-
-    for step in range(0, total_steps):
-        is_g1 = (step < total_steps - 1) & ((step == 0) | ((step & 1) == 1))
-        gidx = tl.where(
-            is_g1,
-            tl.where(step == 0, 0, (step + 1) // 2),
-            tl.where(step == total_steps - 1, num_groups - 1, step // 2 - 1),
-        ).to(tl.int32)
-        gidx64 = gidx.to(tl.int64)
-        g = tl.load(task_expert + gidx64).to(tl.int32)
-        row_start = tl.load(task_row_start + gidx64)
-        rows = tl.load(task_rows + gidx64).to(tl.int32)
-        g64 = g.to(tl.int64)
-
-        if is_g1:
-            tile_begin = gidx64 * n_tiles_g1
-            base_mod = (tile_begin + gidx64) % GRID
-            residue = tl.full((), GRID - 1, tl.int64) - pid.to(tl.int64)
-            first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
-            if first_tile < n_tiles_g1:
-                # AreGroupInputsReady: for every remote source segment that
-                # intersects this M256 group, wait the highest Dispatch CV
-                # covering the segment.  Dispatch publishes CV flags in
-                # ascending order, so the highest CV covers all lower ones.
-                grp_chain = chain4
-                row_end = row_start + rows.to(tl.int64)
-                for src_i in range(P):
-                    if src_i != RANK:
-                        src_start = tl.load(source_offsets + g * P + src_i)
-                        src_count = tl.load(recv_counts + src_i * L + g)
-                        seg_lo = tl.maximum(row_start, src_start)
-                        seg_hi = tl.minimum(row_end, src_start + src_count)
-                        if seg_hi > seg_lo:
-                            peer_base_cv = tl.load(
-                                all_bucket_offsets
-                                + src_i * E_TOT + RANK * L
-                            )
-                            bucket_cv_base = tl.load(
-                                all_bucket_offsets
-                                + src_i * E_TOT + RANK * L + g
-                            )
-                            end_rel = (
-                                bucket_cv_base - peer_base_cv
-                                + (seg_hi - src_start)
-                            )
-                            need_cv = ((end_rel - 1) // 256).to(tl.int32)
-                            tok_disp = _wait_epoch(
-                                flags
-                                + (
-                                    DISP_CV_BASE
-                                    + src_i * max_cv
-                                    + need_cv
-                                )
-                                * STRIDE,
-                                epoch,
-                            )
-                            grp_chain = dl.consume_token(grp_chain, tok_disp)
-                g_xp_u8 = dl.consume_token(recv_x_u8, grp_chain)
-                g_xp = g_xp_u8.to(tl.pointer_type(tl.float8e4nv))
-                g_sxp = dl.consume_token(recv_sf, grp_chain)
-                two_i_r = 2 * I_R
-                w_g = w1_data + g64 * H * two_i_r
-                ws_g = w1_scale + g64 * two_i_r * k_blocks_g1
-                n_sub_m = tl.cdiv(rows, BM1).to(tl.int32)
-                for nt in range(first_tile, n_tiles_g1, GRID):
-                    for nsub in range(0, G1_NSUB):
-                        n_base = nt * G1_LOGICAL_N + nsub * BN1
-                        offs_n = n_base + tl.arange(0, BN1)
-                        n_mask = offs_n < I_R
-                        for mi in range(0, n_sub_m):
-                            offs_m = row_start + mi * BM1 + tl.arange(0, BM1)
-                            m_mask = offs_m < (row_start + rows.to(tl.int64))
-                            acc_gate, acc_up = _gated_gmm1_accumulate(
-                                g_xp, g_sxp, w_g, ws_g,
-                                offs_m, m_mask, offs_n, n_mask,
-                                I_R, H, BM1, BN1, TILE_BK_G1,
-                            )
-                            if g1_tiles_done >= SLOTS:
-                                ext.sync_block_wait(
-                                    "vector", "cube", UB_FREE_EVENT,
-                                    ext.PIPE.PIPE_MTE3, ext.PIPE.PIPE_FIX,
-                                )
-                            slot_g1 = g1_tiles_done % SLOTS
-                            if slot_g1 == 0:
-                                _fixpipe_f322bf16(
-                                    acc_gate, ub_gate0,
-                                    dual_dst_mode=ext.FixpipeDualDstMode.ROW_SPLIT,
-                                )
-                                _fixpipe_f322bf16(
-                                    acc_up, ub_up0,
-                                    dual_dst_mode=ext.FixpipeDualDstMode.ROW_SPLIT,
-                                )
-                            else:
-                                _fixpipe_f322bf16(
-                                    acc_gate, ub_gate1,
-                                    dual_dst_mode=ext.FixpipeDualDstMode.ROW_SPLIT,
-                                )
-                                _fixpipe_f322bf16(
-                                    acc_up, ub_up1,
-                                    dual_dst_mode=ext.FixpipeDualDstMode.ROW_SPLIT,
-                                )
-                            ext.sync_block_set(
-                                "cube", "vector", UB_READY_EVENT,
-                                ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_V,
-                            )
-                            g1_tiles_done += 1
-        else:
-            tile_begin = gidx64 * n_tiles_g2
-            base_mod = (tile_begin + gidx64) % GRID
-            residue = pid.to(tl.int64)
-            first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
-            if first_tile < n_tiles_g2:
-                sh.signal_wait_until(
-                    pipe_flags + gidx * STRIDE,
-                    sh.ACLSHMEM_CMP_EQ,
-                    n_tiles_g1,
-                )
-                w_g = w2_data + g64 * I_R * H
-                ws_g = w2_scale + g64 * H * i_blocks
-                n_sub_m = tl.cdiv(rows, BM2).to(tl.int32)
-                for nt in range(first_tile, n_tiles_g2, GRID):
-                    for nsub in range(0, G2_NSUB):
-                        n_base = nt * G2_LOGICAL_N + nsub * BN2
-                        offs_n = n_base + tl.arange(0, BN2)
-                        n_mask = offs_n < H
-                        for mi in range(0, n_sub_m):
-                            offs_m = row_start + mi * BM2 + tl.arange(0, BM2)
-                            rows64 = offs_m.to(tl.int64)
-                            m_mask = offs_m < (row_start + rows.to(tl.int64))
-                            acc = tl.zeros((BM2, BN2), dtype=tl.float32)
-                            for kk in range(0, I_R // TILE_BK_G2):
-                                k_ofs = kk * TILE_BK_G2
-                                kb = kk * KG2 + offs_kb2
-                                a_tile = tl.load(
-                                    act
-                                    + rows64[:, None] * I_R
-                                    + (k_ofs + offs_k2)[None, :],
-                                    mask=m_mask[:, None],
-                                    other=0.0,
-                                )
-                                asf_tile = tl.load(
-                                    act_sf
-                                    + rows64[:, None] * i_blocks
-                                    + kb[None, :],
-                                    mask=m_mask[:, None],
-                                    other=0,
-                                )
-                                w_tile = tl.load(
-                                    w_g
-                                    + (k_ofs + offs_k2)[:, None] * H
-                                    + offs_n[None, :],
-                                    mask=n_mask[None, :],
-                                    other=0.0,
-                                )
-                                ws_tile = tl.load(
-                                    ws_g
-                                    + offs_n[:, None] * i_blocks
-                                    + kb[None, :],
-                                    mask=n_mask[:, None],
-                                    other=0,
-                                )
-                                ext.compile_hint(a_tile, "dot_pad_only_k")
-                                acc = tl.dot_scaled(
-                                    a_tile, asf_tile, "e4m3",
-                                    w_tile, ws_tile, "e4m3", acc=acc,
-                                )
-                            tl.store(
-                                gmm2_out
-                                + rows64[:, None] * ROW_STRIDE
-                                + offs_n[None, :],
-                                acc.to(gmm2_out.dtype.element_ty),
-                                mask=m_mask[:, None] & n_mask[None, :],
-                            )
-                    ext.sync_block_set(
-                        "cube", "vector", G2_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                    )
-
-    # Drain the last <=2 routed GMM1 UB credits at the end of the unified
-    # compute stream instead of waiting at the boundary between GMM phases.
-    for i in tl.static_range(0, SLOTS):
-        if g1_tiles_done > i:
-            ext.sync_block_wait(
-                "vector", "cube", UB_FREE_EVENT,
-                ext.PIPE.PIPE_MTE3, ext.PIPE.PIPE_FIX,
-            )
-
-
-@triton.jit
-def _fused_routed_vector_schedule(
-    act_fp8,
-    act_sf,
-    recv_w,
-    group_offsets,
-    task_table,
-    pipe_flags,
-    flags,
-    limit,
-    I_R,
-    H,
-    epoch,
-    pid,
-    GRID: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    L: tl.constexpr,
-    TOPK_WEIGHTS_TYPE: tl.constexpr,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    STRIDE: tl.constexpr,
-    FLAG_DISPATCH: tl.constexpr,
-    LOCAL_DISPATCH_SLOT: tl.constexpr,
-    META_SLOT: tl.constexpr,
-    ROUTED_RELAY_BASE: tl.constexpr,
-    RELAY_SLOTS: tl.constexpr,
-    UB_READY_EVENT: tl.constexpr,
-    UB_FREE_EVENT: tl.constexpr,
-    G2_EVENT: tl.constexpr,
-    G2_BASE: tl.constexpr,
-    MAX_MBLOCKS: tl.constexpr,
-    ub_gate0,
-    ub_up0,
-    ub_gate1,
-    ub_up1,
-):
-    """Paired AIV cooperative routed loop: GMM1 activation + GMM2 relay.
-
-    Both sub-blocks consume the GMM1 FIX UB mailbox together (ROW_SPLIT).
-    AIV0 additionally consumes the paired Cube GMM2 completion events in the
-    same interleaved task order and publishes the per-M256-group counters.
-    """
-    BM1: tl.constexpr = 128
-    BN1: tl.constexpr = TILE_BN
-    SLOTS: tl.constexpr = 2
-    UB_HALF_M: tl.constexpr = BM1 // 2
-    UB_VEC_ROWS: tl.constexpr = 32
-    NG1: tl.constexpr = BN1 // 32
-    G1_LOGICAL_N: tl.constexpr = TILE_BN
-    G2_LOGICAL_N: tl.constexpr = 256
-    G1_NSUB: tl.constexpr = 1
-
-    chain5 = tl.full((), 0, tl.int32)
-    token5_meta = _wait_epoch(
-        pipe_flags + META_SLOT * STRIDE, epoch
-    )
-    chain5 = dl.consume_token(chain5, token5_meta)
-    group_offsets = dl.consume_token(group_offsets, chain5)
-    task_table = dl.consume_token(task_table, chain5)
-    task_expert = task_table
-    task_row_start = task_table + MAX_MBLOCKS
-    task_rows = task_table + 2 * MAX_MBLOCKS
-    num_groups = tl.load(group_offsets + L).to(tl.int32)
-    n_tiles_g1 = tl.cdiv(I_R, G1_LOGICAL_N).to(tl.int32)
-    n_tiles_g2 = tl.cdiv(H, G2_LOGICAL_N).to(tl.int32)
-    i_blocks_r = I_R // 32
-    total_steps = 2 * num_groups
-    sub = ext.sub_vec_id()
-    offs_gp_g1 = tl.arange(0, NG1)
-
-    if TOPK_WEIGHTS_TYPE == 1:
-        token5_local = _wait_epoch(
-            pipe_flags + LOCAL_DISPATCH_SLOT * STRIDE, epoch
-        )
-        chain5 = dl.consume_token(chain5, token5_local)
-        for peer in range(P):
-            if peer != RANK:
-                token5 = _wait_epoch(
-                    flags + (FLAG_DISPATCH + peer) * STRIDE, epoch
-                )
-                chain5 = dl.consume_token(chain5, token5)
-        rw5 = dl.consume_token(recv_w, chain5)
-    else:
-        rw5 = recv_w
-
-    relay_seq = tl.full((), 0, tl.int32)
-    tiles_done_g1 = tl.full((), 0, tl.int32)
-    done_ptr_g1 = pipe_flags + (ROUTED_RELAY_BASE + pid) * STRIDE
-    ack_ptr_g1 = pipe_flags + (ROUTED_RELAY_BASE + RELAY_SLOTS // 2 + pid) * STRIDE
-
-    for step in range(0, total_steps):
-        is_g1 = (step < total_steps - 1) & ((step == 0) | ((step & 1) == 1))
-        gidx = tl.where(
-            is_g1,
-            tl.where(step == 0, 0, (step + 1) // 2),
-            tl.where(step == total_steps - 1, num_groups - 1, step // 2 - 1),
-        ).to(tl.int32)
-        gidx64 = gidx.to(tl.int64)
-        if is_g1:
-            row_start = tl.load(task_row_start + gidx64)
-            rows = tl.load(task_rows + gidx64).to(tl.int32)
-            tile_begin = gidx64 * n_tiles_g1
-            base_mod = (tile_begin + gidx64) % GRID
-            residue = tl.full((), GRID - 1, tl.int64) - pid.to(tl.int64)
-            first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
-            n_sub_m = tl.cdiv(rows, BM1).to(tl.int32)
-            for nt in range(first_tile, n_tiles_g1, GRID):
-                for nsub in range(0, G1_NSUB):
-                    n_base = nt * G1_LOGICAL_N + nsub * BN1
-                    offs_n = n_base + tl.arange(0, BN1)
-                    n_mask = offs_n < I_R
-                    for mi in range(0, n_sub_m):
-                        ext.sync_block_wait(
-                            "cube", "vector", UB_READY_EVENT,
-                            ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_V,
-                        )
-                        relay_seq += 1
-                        slot_g1 = tiles_done_g1 % SLOTS
-                        row_base = row_start + mi * BM1
-                        for row_chunk in tl.static_range(
-                            0, UB_HALF_M, UB_VEC_ROWS
-                        ):
-                            if slot_g1 == 0:
-                                act = bl.to_tensor(
-                                    ub_gate0.subview(
-                                        [row_chunk, 0],
-                                        [UB_VEC_ROWS, BN1],
-                                        [1, 1],
-                                    ),
-                                    writable=False,
-                                )
-                                lin = bl.to_tensor(
-                                    ub_up0.subview(
-                                        [row_chunk, 0],
-                                        [UB_VEC_ROWS, BN1],
-                                        [1, 1],
-                                    ),
-                                    writable=False,
-                                )
-                            else:
-                                act = bl.to_tensor(
-                                    ub_gate1.subview(
-                                        [row_chunk, 0],
-                                        [UB_VEC_ROWS, BN1],
-                                        [1, 1],
-                                    ),
-                                    writable=False,
-                                )
-                                lin = bl.to_tensor(
-                                    ub_up1.subview(
-                                        [row_chunk, 0],
-                                        [UB_VEC_ROWS, BN1],
-                                        [1, 1],
-                                    ),
-                                    writable=False,
-                                )
-                            gate = act.to(tl.float32)
-                            up = lin.to(tl.float32)
-                            s = _clamped_swiglu(gate, up, limit)
-                            rows_idx = (
-                                row_base + sub * UB_HALF_M + row_chunk
-                                + tl.arange(0, UB_VEC_ROWS)
-                            )
-                            rmask = rows_idx < (row_start + rows.to(tl.int64))
-                            rows64 = rows_idx.to(tl.int64)
-                            if TOPK_WEIGHTS_TYPE == 1:
-                                route = tl.load(
-                                    rw5 + rows64, mask=rmask, other=0.0
-                                ).to(tl.float32)
-                                s = s * route[:, None]
-                            s = tl.where(n_mask[None, :], s, 0.0)
-                            s = s.to(tl.bfloat16).to(tl.float32)
-                            q, sf = _mxfp8_quantize_rows(s, UB_VEC_ROWS, BN1)
-                            tl.store(
-                                act_fp8 + rows64[:, None] * I_R + offs_n[None, :],
-                                q.to(act_fp8.dtype.element_ty),
-                                mask=rmask[:, None] & n_mask[None, :],
-                            )
-                            gcols = (n_base // 32) + offs_gp_g1
-                            tl.store(
-                                act_sf
-                                + rows64[:, None] * i_blocks_r + gcols[None, :],
-                                sf,
-                                mask=rmask[:, None] & (gcols[None, :] < i_blocks_r),
-                            )
-                        if sub == 0:
-                            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                            tok = _wait_epoch(done_ptr_g1, relay_seq)
-                            pf = dl.consume_token(pipe_flags, tok)
-                            if mi == n_sub_m - 1:
-                                sh.signal_op(
-                                    pf + gidx * STRIDE,
-                                    1,
-                                    sh.ACLSHMEM_SIGNAL_ADD,
-                                    RANK,
-                                )
-                            sh.signal_op(
-                                ack_ptr_g1,
-                                relay_seq,
-                                sh.ACLSHMEM_SIGNAL_SET,
-                                RANK,
-                            )
-                        else:
-                            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                            sh.signal_op(
-                                done_ptr_g1,
-                                relay_seq,
-                                sh.ACLSHMEM_SIGNAL_SET,
-                                RANK,
-                            )
-                            tok_ack = _wait_epoch(ack_ptr_g1, relay_seq)
-                            done_ptr_g1 = dl.consume_token(done_ptr_g1, tok_ack)
-                        ext.sync_block_set(
-                            "vector", "cube", UB_FREE_EVENT,
-                            ext.PIPE.PIPE_MTE3, ext.PIPE.PIPE_FIX,
-                        )
-                        tiles_done_g1 += 1
-        else:
-            if sub == 0:
-                tile_begin = gidx64 * n_tiles_g2
-                base_mod = (tile_begin + gidx64) % GRID
-                residue = pid.to(tl.int64)
-                first_tile = ((residue + GRID - base_mod) % GRID).to(tl.int32)
-                for nt in range(first_tile, n_tiles_g2, GRID):
-                    ext.sync_block_wait(
-                        "cube", "vector", G2_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                    )
-                    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                    sh.signal_op(
-                        pipe_flags + (G2_BASE + gidx) * STRIDE,
-                        1,
-                        sh.ACLSHMEM_SIGNAL_ADD,
-                        RANK,
-                    )
-
-
-# ---------------------------------------------------------------------------
-# P7/P8: GMM2 Cube + AIV0 completion relay + SharedGmm2 + CombineSend
-# ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _fused_shared_gmm2_cube(
-    act,
-    act_sf,
-    weight,
-    weight_scale,
-    shared_out,
-    B,
-    H,
-    I_S,
-    S,
-    pid,
-    pipe_flags,
-    GRID: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    TILE_BK: tl.constexpr,
-    SHARED_BASE: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-    SHARED_G2_EVENT: tl.constexpr,
-):
-    """Shared GMM2 with AscendC M256-group / N256 logical tasks.
-
-    Each logical tile waits ``sharedActivationDone[group]`` (per-M128-slice
-    count) and emits one completion event after its up-to-four physical
-    M128xN128 subtiles are stored.
-    """
-    GROUP_M: tl.constexpr = 256
-    BM: tl.constexpr = 128
-    BN: tl.constexpr = TILE_BN
-    BK: tl.constexpr = TILE_BK
-    KG: tl.constexpr = TILE_BK // 32
-    pad_blocks = ((I_S + 63) // 64) * 2
-    pad_k = pad_blocks * 32
-    k_iters = pad_blocks // KG
-    n_groups = tl.cdiv(B, GROUP_M).to(tl.int32)
-    n_g1_tiles = tl.cdiv(I_S, 256).to(tl.int32)
-    n_g2_tiles = tl.cdiv(H, 256).to(tl.int32)
-    offs_k = tl.arange(0, BK)
-    offs_kb = tl.arange(0, KG)
-    offs_n_base = tl.arange(0, BN)
-    row_offs = tl.arange(0, BM)
-    for s in range(S):
-        s64 = s.to(tl.int64)
-        w_s = weight + s64 * pad_k * H
-        ws_s = weight_scale + s64 * H * pad_blocks
-        for group in range(0, n_groups):
-            rows_grp = tl.minimum(B - group * GROUP_M, GROUP_M)
-            slice_count = tl.cdiv(rows_grp, BM).to(tl.int32)
-            base_tile = group * n_g2_tiles
-            first_tile = (
-                (pid.to(tl.int32) + GRID - (base_tile % GRID)) % GRID
-            ).to(tl.int32)
-            if first_tile < n_g2_tiles:
-                expected_act = (n_g1_tiles * slice_count).to(tl.int32)
-                sh.signal_wait_until(
-                    pipe_flags
-                    + (SHARED_BASE + s * n_groups + group) * SIGNAL_STRIDE_C,
-                    sh.ACLSHMEM_CMP_EQ,
-                    expected_act,
-                )
-                for tile in range(first_tile, n_g2_tiles, GRID):
-                    n_base = tile * 256
-                    nsub_count = tl.minimum(
-                        tl.cdiv(H - n_base, 128), 2
-                    ).to(tl.int32)
-                    for sl in range(0, slice_count):
-                        row_start = group * GROUP_M + sl * BM
-                        offs_m = row_start + row_offs
-                        m_mask = offs_m < B
-                        for ns in range(0, nsub_count):
-                            offs_n = n_base + ns * 128 + offs_n_base
-                            n_mask = offs_n < H
-                            acc = tl.zeros((BM, BN), dtype=tl.float32)
-                            for kk in range(0, k_iters):
-                                k_ofs = kk * BK
-                                kb = kk * KG + offs_kb
-                                rows64 = s64 * B + offs_m.to(tl.int64)
-                                a_tile = tl.load(
-                                    act + rows64[:, None] * pad_k
-                                    + (k_ofs + offs_k)[None, :],
-                                    mask=m_mask[:, None],
-                                    other=0.0,
-                                )
-                                asf_tile = tl.load(
-                                    act_sf + rows64[:, None] * pad_blocks
-                                    + kb[None, :],
-                                    mask=m_mask[:, None],
-                                    other=0,
-                                )
-                                w_tile = tl.load(
-                                    w_s + (k_ofs + offs_k)[:, None] * H
-                                    + offs_n[None, :],
-                                    mask=n_mask[None, :],
-                                    other=0.0,
-                                )
-                                ws_tile = tl.load(
-                                    ws_s + offs_n[:, None] * pad_blocks
-                                    + kb[None, :],
-                                    mask=n_mask[:, None],
-                                    other=0,
-                                )
-                                ext.compile_hint(a_tile, "dot_pad_only_k")
-                                acc = tl.dot_scaled(
-                                    a_tile, asf_tile, "e4m3",
-                                    w_tile, ws_tile, "e4m3", acc=acc,
-                                )
-                            out_rows = s64 * B + offs_m[:, None].to(tl.int64)
-                            tl.store(
-                                shared_out + out_rows * H + offs_n[None, :],
-                                acc.to(shared_out.dtype.element_ty),
-                                mask=m_mask[:, None] & n_mask[None, :],
-                            )
-                    ext.sync_block_set(
-                        "cube", "vector", SHARED_G2_EVENT,
-                        ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                    )
-
-
-@triton.jit
-def _fused_shared_gmm2_serialize(
-    pipe_flags,
-    B,
-    H,
-    S,
-    pid,
-    GRID: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    SHARED_G2_EVENT: tl.constexpr,
-    SHARED_OUT_BASE: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-    RANK: tl.constexpr,
-):
-    """AIV0: publish per-M256-group shared GMM2 completion counts."""
-    GROUP_M: tl.constexpr = 256
-    n_groups = tl.cdiv(B, GROUP_M).to(tl.int32)
-    n_g2_tiles = tl.cdiv(H, 256).to(tl.int32)
-    for s in range(S):
-        for group in range(0, n_groups):
-            base_tile = group * n_g2_tiles
-            first_tile = (
-                (pid.to(tl.int32) + GRID - (base_tile % GRID)) % GRID
-            ).to(tl.int32)
-            for tile in range(first_tile, n_g2_tiles, GRID):
-                ext.sync_block_wait(
-                    "cube", "vector", SHARED_G2_EVENT,
-                    ext.PIPE.PIPE_FIX, ext.PIPE.PIPE_MTE2,
-                )
-                sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                sh.signal_op(
-                    pipe_flags
-                    + (SHARED_OUT_BASE + s * n_groups + group)
-                    * SIGNAL_STRIDE_C,
-                    1,
-                    sh.ACLSHMEM_SIGNAL_ADD,
-                    RANK,
-                )
-
-
-@triton.jit
-def _fused_combine_send(
-    gmm2_out,
-    returned,
-    recv_counts,
-    source_offsets,
-    expert_offsets,
-    mblock_offsets,
-    all_bucket_offsets,
-    pipe_flags,
-    flags,
-    epoch,
-    H,
-    B,
-    pid,
-    GRID: tl.constexpr,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    L: tl.constexpr,
-    K: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    G2_BASE: tl.constexpr,
-    FLAG_BASE: tl.constexpr,
-    P0_BASE: tl.constexpr,
-    P1_BASE: tl.constexpr,
-    META_SLOT: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-    TABLE_SRC_READY_BASE: tl.constexpr,
-    SELF_COMBINE_SLOT: tl.constexpr,
-    MAX_ELEMS: tl.constexpr,
-    ROW_STRIDE: tl.constexpr,
-    SELF_COPY_WORKERS: tl.constexpr,
-):
-    """AIV1: stream completed GMM2 M256 groups back to each source rank.
-
-    Rows are sent in ascending returned-layout order.  As each communication
-    CV chunk (``COMM_CV_ROWS``) completes, the sender publishes a per-peer
-    per-CV ready slot so Finalize can consume tokens as soon as their own
-    routed rows (and shared group) are ready, matching AscendC Reduce's
-    per-token dependencies instead of waiting for every peer globally.
-    """
-    GROUP_M: tl.constexpr = 256
-    CV_ROWS: tl.constexpr = 256
-    ROW_CHUNK: tl.constexpr = 16
-    PUT_ROWS: tl.constexpr = 128
-    BH: tl.constexpr = 256
-    E: tl.constexpr = P * L
-    n_tiles_h = tl.cdiv(H, GROUP_M)
-    max_cv = tl.cdiv(B * K, CV_ROWS).to(tl.int32)
-    # [5P+1, +P*max_cv) is Dispatch CV ready; Combine CV slots follow it.
-    CV_FLAG_BASE = FLAG_BASE + 3 * P + 1 + P * max_cv
-    for src in range(pid, P, GRID):
-        src_chain = tl.full((), 0, tl.int32)
-        tok_src_meta = _wait_epoch(
-            pipe_flags + META_SLOT * SIGNAL_STRIDE_C, epoch
-        )
-        src_chain = dl.consume_token(src_chain, tok_src_meta)
-        if src != RANK:
-            # P0/P8 start handshake: the source rank has reset its flags and
-            # can accept this epoch's Returned rows / Combine CV signals.
-            tok_p0 = _wait_epoch(
-                flags + (P0_BASE + src) * SIGNAL_STRIDE_C, epoch
-            )
-            src_chain = dl.consume_token(src_chain, tok_p0)
-        tok_src = _wait_epoch(
-            pipe_flags
-            + (TABLE_SRC_READY_BASE + src) * SIGNAL_STRIDE_C,
-            epoch,
-        )
-        src_chain = dl.consume_token(src_chain, tok_src)
-        recv_counts = dl.consume_token(recv_counts, src_chain)
-        source_offsets = dl.consume_token(source_offsets, src_chain)
-        expert_offsets = dl.consume_token(expert_offsets, src_chain)
-        mblock_offsets = dl.consume_token(mblock_offsets, src_chain)
-        abo = dl.consume_token(all_bucket_offsets, src_chain)
-        peer_base = tl.load(abo + src * E + RANK * L).to(tl.int64)
-        if RANK + 1 < P:
-            peer_end = tl.load(abo + src * E + (RANK + 1) * L).to(tl.int64)
-        else:
-            peer_end = (B * K).to(tl.int64)
-        peer_rows = peer_end - peer_base
-        cv_count = tl.cdiv(peer_rows, CV_ROWS).to(tl.int32)
-        published_cv = tl.full((), 0, tl.int32)
-        if src != RANK:
-            for le in range(L):
-                count = tl.load(recv_counts + src * L + le).to(tl.int64)
-                if count > 0:
-                    src_row = tl.load(source_offsets + le * P + src).to(tl.int64)
-                    dst_row = tl.load(
-                        abo + src * E + RANK * L + le
-                    ).to(tl.int64)
-                    exp_start = tl.load(expert_offsets + le).to(tl.int64)
-                    grp_base = tl.load(mblock_offsets + le).to(tl.int32)
-                    first_grp = ((src_row - exp_start) // GROUP_M).to(tl.int32)
-                    last_grp = (
-                        (src_row + count - 1 - exp_start) // GROUP_M
-                    ).to(tl.int32)
-                    for grp in range(first_grp, last_grp + 1):
-                        grp_idx = grp_base + grp
-                        tok = _wait_counter_eq(
-                            pipe_flags
-                            + (G2_BASE + grp_idx) * SIGNAL_STRIDE_C,
-                            n_tiles_h,
-                        )
-                        chain = dl.consume_token(
-                            tl.full((), 0, tl.int32), tok
-                        )
-                        g2_src = dl.consume_token(gmm2_out, chain)
-                        seg_lo = tl.maximum(
-                            src_row, exp_start + grp.to(tl.int64) * GROUP_M
-                        )
-                        seg_hi = tl.minimum(
-                            src_row + count,
-                            exp_start + (grp.to(tl.int64) + 1) * GROUP_M,
-                        )
-                        if seg_hi > seg_lo:
-                            nrows = seg_hi - seg_lo
-                            dst_seg = dst_row + (seg_lo - src_row)
-                            if ROW_STRIDE == H:
-                                # AscendC TryRemote batches each URMA PUT at
-                                # most 128 BF16 rows.
-                                nrows32 = nrows.to(tl.int32)
-                                for r0 in range(0, nrows32, PUT_ROWS):
-                                    chunk = tl.minimum(
-                                        nrows - r0.to(tl.int64),
-                                        PUT_ROWS,
-                                    )
-                                    total = chunk * H
-                                    src_base = seg_lo + r0.to(tl.int64)
-                                    dst_base = dst_seg + r0.to(tl.int64)
-                                    for off in range(0, total, MAX_ELEMS):
-                                        n = tl.minimum(total - off, MAX_ELEMS)
-                                        sh.putmem_nbi_lowlevel(
-                                            returned
-                                            + dst_base * H + off,
-                                            g2_src
-                                            + src_base * ROW_STRIDE + off,
-                                            (n * 2).to(tl.int32),
-                                            src,
-                                            transport=sh.ACLSHMEM_TRANSPORT_UDMA,
-                                        )
-                            else:
-                                for rr in range(0, nrows.to(tl.int32)):
-                                    src_row_abs = seg_lo + rr
-                                    dst_row_abs = dst_seg + rr
-                                    for col0 in range(0, H, MAX_ELEMS):
-                                        ncols = tl.minimum(
-                                            H - col0, MAX_ELEMS
-                                        )
-                                        sh.putmem_nbi_lowlevel(
-                                            returned
-                                            + dst_row_abs * H + col0,
-                                            g2_src
-                                            + src_row_abs * ROW_STRIDE + col0,
-                                            (ncols * 2).to(tl.int32),
-                                            src,
-                                            transport=sh.ACLSHMEM_TRANSPORT_UDMA,
-                                        )
-                            sent_rel = dst_seg + nrows - peer_base
-                            completed_cv = (sent_rel // CV_ROWS).to(tl.int32)
-                            if completed_cv > published_cv:
-                                sh.quiet_lowlevel(
-                                    src,
-                                    transport=sh.ACLSHMEM_TRANSPORT_UDMA,
-                                )
-                                for cv in range(published_cv, completed_cv):
-                                    dl.notify(
-                                        flags
-                                        + (
-                                            CV_FLAG_BASE
-                                            + RANK * max_cv
-                                            + cv
-                                        )
-                                        * SIGNAL_STRIDE_C,
-                                        src,
-                                        signal=epoch,
-                                        sig_op="set",
-                                    )
-                                published_cv = completed_cv
-            if published_cv < cv_count:
-                sh.quiet_lowlevel(src, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
-                for cv in range(published_cv, cv_count):
-                    dl.notify(
-                        flags
-                        + (CV_FLAG_BASE + RANK * max_cv + cv)
-                        * SIGNAL_STRIDE_C,
-                        src,
-                        signal=epoch,
-                        sig_op="set",
-                    )
-            sh.quiet_lowlevel(src, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
-            dl.notify(
-                flags + (FLAG_BASE + RANK) * SIGNAL_STRIDE_C,
-                src,
-                signal=epoch,
-                sig_op="set",
-            )
-            # Phase1 finished: all Combine CVs for this source are committed
-            # and the local QP is quiet.  The source rank observes p1 at P10.
-            dl.notify(
-                flags + (P1_BASE + RANK) * SIGNAL_STRIDE_C,
-                src,
-                signal=epoch,
-                sig_op="set",
-            )
-        else:
-            if SELF_COPY_WORKERS > 0:
-                # Self rows have no network hop.  Collect the per-CV flags
-                # published by the configured self-copy AIV1 helpers, then
-                # release P1.
-                for cv in range(0, cv_count):
-                    tok_cv_self = _wait_epoch(
-                        flags
-                        + (CV_FLAG_BASE + RANK * max_cv + cv)
-                        * SIGNAL_STRIDE_C,
-                        epoch,
-                    )
-                    src_chain = dl.consume_token(src_chain, tok_cv_self)
-                sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                sh.signal_op(
-                    pipe_flags + SELF_COMBINE_SLOT * SIGNAL_STRIDE_C,
-                    epoch,
-                    sh.ACLSHMEM_SIGNAL_SET,
-                    RANK,
-                )
-                sh.signal_op(
-                    flags + (P1_BASE + RANK) * SIGNAL_STRIDE_C,
-                    epoch,
-                    sh.ACLSHMEM_SIGNAL_SET,
-                    RANK,
-                )
-            else:
-                for le in range(L):
-                    count = tl.load(recv_counts + RANK * L + le).to(tl.int64)
-                    if count > 0:
-                        src_row = tl.load(
-                            source_offsets + le * P + RANK
-                        ).to(tl.int64)
-                        dst_row = tl.load(
-                            abo + RANK * E + RANK * L + le
-                        ).to(tl.int64)
-                        exp_start = tl.load(expert_offsets + le).to(tl.int64)
-                        grp_base = tl.load(mblock_offsets + le).to(tl.int32)
-                        first_grp = ((src_row - exp_start) // GROUP_M).to(tl.int32)
-                        last_grp = (
-                            (src_row + count - 1 - exp_start) // GROUP_M
-                        ).to(tl.int32)
-                        for grp in range(first_grp, last_grp + 1):
-                            grp_idx = grp_base + grp
-                            tok = _wait_counter_eq(
-                                pipe_flags
-                                + (G2_BASE + grp_idx) * SIGNAL_STRIDE_C,
-                                n_tiles_h,
-                            )
-                            chain = dl.consume_token(
-                                tl.full((), 0, tl.int32), tok
-                            )
-                            g2_src = dl.consume_token(gmm2_out, chain)
-                            seg_lo = tl.maximum(
-                                src_row, exp_start + grp.to(tl.int64) * GROUP_M
-                            )
-                            seg_hi = tl.minimum(
-                                src_row + count,
-                                exp_start + (grp.to(tl.int64) + 1) * GROUP_M,
-                            )
-                            if seg_hi > seg_lo:
-                                nrows = (seg_hi - seg_lo).to(tl.int32)
-                                dst_seg = dst_row + (seg_lo - src_row)
-                                for r0 in range(0, nrows, ROW_CHUNK):
-                                    rr = r0 + tl.arange(0, ROW_CHUNK)
-                                    rmask = rr < nrows
-                                    src_rows = seg_lo + rr.to(tl.int64)
-                                    dst_rows = dst_seg + rr.to(tl.int64)
-                                    for c0 in range(0, H, BH):
-                                        cols = c0 + tl.arange(0, BH)
-                                        mask = rmask[:, None] & (cols[None, :] < H)
-                                        values = tl.load(
-                                            g2_src
-                                            + src_rows[:, None] * ROW_STRIDE
-                                            + cols[None, :],
-                                            mask=mask,
-                                            other=0.0,
-                                        )
-                                        tl.store(
-                                            returned
-                                            + dst_rows[:, None] * H
-                                            + cols[None, :],
-                                            values,
-                                            mask=mask,
-                                        )
-                                sent_rel = (
-                                    dst_seg + (seg_hi - seg_lo) - peer_base
-                                )
-                                completed_cv = (sent_rel // CV_ROWS).to(tl.int32)
-                                if completed_cv > published_cv:
-                                    sh.quiet_lowlevel(
-                                        transport=sh.ACLSHMEM_TRANSPORT_MTE
-                                    )
-                                    for cv in range(published_cv, completed_cv):
-                                        sh.signal_op(
-                                            flags
-                                            + (
-                                                CV_FLAG_BASE
-                                                + RANK * max_cv
-                                                + cv
-                                            )
-                                            * SIGNAL_STRIDE_C,
-                                            epoch,
-                                            sh.ACLSHMEM_SIGNAL_SET,
-                                            RANK,
-                                        )
-                                    published_cv = completed_cv
-                if published_cv < cv_count:
-                    sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                    for cv in range(published_cv, cv_count):
-                        sh.signal_op(
-                            flags
-                            + (CV_FLAG_BASE + RANK * max_cv + cv)
-                            * SIGNAL_STRIDE_C,
-                            epoch,
-                            sh.ACLSHMEM_SIGNAL_SET,
-                            RANK,
-                        )
-                sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                sh.signal_op(
-                    pipe_flags + SELF_COMBINE_SLOT * SIGNAL_STRIDE_C,
-                    epoch,
-                    sh.ACLSHMEM_SIGNAL_SET,
-                    RANK,
-                )
-                # Self-completion equivalent of phase1 finished (no network).
-                sh.signal_op(
-                    flags + (P1_BASE + RANK) * SIGNAL_STRIDE_C,
-                    epoch,
-                    sh.ACLSHMEM_SIGNAL_SET,
-                    RANK,
-                )
-    if SELF_COPY_WORKERS > 0:
-        if (pid >= P) & (pid < P + SELF_COPY_WORKERS):
-            # Parallel local copy: configured AIV1 helpers claim disjoint CV
-            # ranges of this rank's self-return rows (source == RANK).  Each
-            # block waits only the GMM2 groups covering its rows, copies into
-            # ``returned`` and publishes that CV's ready slot independently.
-            sw = pid - P
-            nsw = SELF_COPY_WORKERS
-            w_chain = tl.full((), 0, tl.int32)
-            tok_meta_w = _wait_epoch(
-                pipe_flags + META_SLOT * SIGNAL_STRIDE_C, epoch
-            )
-            w_chain = dl.consume_token(w_chain, tok_meta_w)
-            tok_tbl_w = _wait_epoch(
-                pipe_flags
-                + (TABLE_SRC_READY_BASE + RANK) * SIGNAL_STRIDE_C,
-                epoch,
-            )
-            w_chain = dl.consume_token(w_chain, tok_tbl_w)
-            w_rc = dl.consume_token(recv_counts, w_chain)
-            w_so = dl.consume_token(source_offsets, w_chain)
-            w_eo = dl.consume_token(expert_offsets, w_chain)
-            w_mo = dl.consume_token(mblock_offsets, w_chain)
-            w_abo = dl.consume_token(all_bucket_offsets, w_chain)
-            self_base = tl.load(
-                w_abo + RANK * E + RANK * L
-            ).to(tl.int64)
-            if RANK + 1 < P:
-                self_end = tl.load(
-                    w_abo + RANK * E + (RANK + 1) * L
-                ).to(tl.int64)
-            else:
-                self_end = (B * K).to(tl.int64)
-            self_rows = self_end - self_base
-            self_cvs = tl.cdiv(self_rows, CV_ROWS).to(tl.int32)
-            for cv in range(sw, self_cvs, nsw):
-                cv_lo = cv.to(tl.int64) * CV_ROWS
-                cv_hi = cv_lo + CV_ROWS
-                for le in range(L):
-                    count = tl.load(w_rc + RANK * L + le).to(tl.int64)
-                    if count > 0:
-                        dst_row = tl.load(
-                            w_abo + RANK * E + RANK * L + le
-                        ).to(tl.int64)
-                        rel_lo = dst_row - self_base
-                        rel_hi = rel_lo + count
-                        lo = tl.maximum(rel_lo, cv_lo)
-                        hi = tl.minimum(rel_hi, cv_hi)
-                        if hi > lo:
-                            nrows = (hi - lo).to(tl.int32)
-                            src_row = tl.load(
-                                w_so + le * P + RANK
-                            ).to(tl.int64)
-                            exp_start = tl.load(w_eo + le).to(tl.int64)
-                            grp_base = tl.load(w_mo + le).to(tl.int32)
-                            first_src = src_row + (lo - rel_lo)
-                            last_src = first_src + nrows.to(tl.int64) - 1
-                            first_grp = (
-                                (first_src - exp_start) // GROUP_M
-                            ).to(tl.int32)
-                            last_grp = (
-                                (last_src - exp_start) // GROUP_M
-                            ).to(tl.int32)
-                            for grp in range(first_grp, last_grp + 1):
-                                grp_idx = grp_base + grp
-                                tok_g2 = _wait_counter_eq(
-                                    pipe_flags
-                                    + (G2_BASE + grp_idx) * SIGNAL_STRIDE_C,
-                                    n_tiles_h,
-                                )
-                                g_chain = dl.consume_token(
-                                    tl.full((), 0, tl.int32), tok_g2
-                                )
-                                g2_src = dl.consume_token(gmm2_out, g_chain)
-                                seg_lo = tl.maximum(
-                                    first_src,
-                                    exp_start + grp.to(tl.int64) * GROUP_M,
-                                )
-                                seg_hi = tl.minimum(
-                                    first_src + nrows.to(tl.int64),
-                                    exp_start
-                                    + (grp.to(tl.int64) + 1) * GROUP_M,
-                                )
-                                if seg_hi > seg_lo:
-                                    g_nrows = (seg_hi - seg_lo).to(tl.int32)
-                                    dst_off = lo + (seg_lo - first_src)
-                                    for r0 in range(0, g_nrows, ROW_CHUNK):
-                                        rr = r0 + tl.arange(0, ROW_CHUNK)
-                                        rmask = rr < g_nrows
-                                        src_rows = seg_lo + rr.to(tl.int64)
-                                        dst_rows = (
-                                            self_base + dst_off
-                                            + rr.to(tl.int64)
-                                        )
-                                        for c0 in range(0, H, BH):
-                                            cols = c0 + tl.arange(0, BH)
-                                            mask = rmask[:, None] & (
-                                                cols[None, :] < H
-                                            )
-                                            values = tl.load(
-                                                g2_src
-                                                + src_rows[:, None] * ROW_STRIDE
-                                                + cols[None, :],
-                                                mask=mask,
-                                                other=0.0,
-                                            )
-                                            tl.store(
-                                                returned
-                                                + dst_rows[:, None] * H
-                                                + cols[None, :],
-                                                values,
-                                                mask=mask,
-                                            )
-                sh.quiet_lowlevel(
-                    transport=sh.ACLSHMEM_TRANSPORT_MTE
-                )
-                sh.signal_op(
-                    flags
-                    + (CV_FLAG_BASE + RANK * max_cv + cv)
-                    * SIGNAL_STRIDE_C,
-                    epoch,
-                    sh.ACLSHMEM_SIGNAL_SET,
-                    RANK,
-                )
-
-
-# ---------------------------------------------------------------------------
-# P9: Finalize / Reduce (routed + fused shared add)
-# ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _fused_finalize_token(
-    b,
-    returned,
-    scatter_map,
-    topk_idx,
-    bucket_offsets,
-    topk_weights,
-    shared_out,
-    out_y,
-    flags,
-    pipe_flags,
-    B,
-    H,
-    epoch,
-    routed_scale,
-    chain_in,
-    L: tl.constexpr,
-    K: tl.constexpr,
-    S,
-    TOPK_WEIGHTS_TYPE: tl.constexpr,
-    SCALE_ROUTED: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-    SHARED_OUT_BASE: tl.constexpr,
-    CV_FLAG_BASE,
-    max_cv,
-    n_groups_s,
-    n_tiles_h,
-    h_tiles,
-):
-    """Finalize one token from its exact per-route Combine CV flags."""
-    BH: tl.constexpr = 1024
-    CV_ROWS: tl.constexpr = 256
-    h_offs = tl.arange(0, BH)
-    b64 = b.to(tl.int64)
-    tok_chain = chain_in
-    for k in range(0, K):
-        slot = b64 * K + k
-        expert = tl.load(topk_idx + slot).to(tl.int64)
-        owner = (expert // L).to(tl.int32)
-        row = tl.load(scatter_map + slot).to(tl.int64)
-        peer_base = tl.load(bucket_offsets + owner * L).to(tl.int64)
-        cv = ((row - peer_base) // CV_ROWS).to(tl.int32)
-        tok_cv = _wait_epoch(
-            flags
-            + (CV_FLAG_BASE + owner * max_cv + cv) * SIGNAL_STRIDE_C,
-            epoch,
-        )
-        tok_chain = dl.consume_token(tok_chain, tok_cv)
-    sh_chain = tok_chain
-    for s in range(0, S):
-        tok_sh = _wait_counter_eq(
-            pipe_flags
-            + (SHARED_OUT_BASE + s * n_groups_s + (b // 256))
-            * SIGNAL_STRIDE_C,
-            n_tiles_h,
-        )
-        sh_chain = dl.consume_token(sh_chain, tok_sh)
-    ret = dl.consume_token(returned, tok_chain)
-    sh_out = dl.consume_token(shared_out, sh_chain)
-    for ht in range(0, h_tiles):
-        cols = ht * BH + h_offs
-        h_mask = cols < H
-        acc = tl.zeros((BH,), dtype=tl.float32)
-        for k in range(0, K):
-            row = tl.load(scatter_map + b64 * K + k).to(tl.int64)
-            val = tl.load(
-                ret + row * H + cols,
-                mask=h_mask,
-                other=0.0,
-            ).to(tl.float32)
-            if TOPK_WEIGHTS_TYPE == 0:
-                weight = tl.load(topk_weights + b64 * K + k).to(tl.float32)
-                val = val * weight
-            acc += val
-        if SCALE_ROUTED:
-            acc = acc * routed_scale
-        for s in range(0, S):
-            s64 = s.to(tl.int64)
-            acc += tl.load(
-                sh_out + (s64 * B + b64) * H + cols,
-                mask=h_mask,
-                other=0.0,
-            ).to(tl.float32)
-        tl.store(
-            out_y + b64 * H + cols,
-            acc.to(out_y.dtype.element_ty),
-            mask=h_mask,
-        )
-
-
-@triton.jit
-def _fused_finalize(
-    returned,
-    scatter_map,
-    topk_idx,
-    bucket_offsets,
-    topk_weights,
-    shared_out,
-    out_y,
-    counts,
-    stats,
-    flags,
-    pipe_flags,
-    B,
-    H,
-    epoch,
-    limit,
-    routed_scale,
-    pid,
-    GRID: tl.constexpr,
-    RANK: tl.constexpr,
-    P: tl.constexpr,
-    L: tl.constexpr,
-    K: tl.constexpr,
-    S,
-    TOPK_WEIGHTS_TYPE: tl.constexpr,
-    SCALE_ROUTED: tl.constexpr,
-    ADD_STATS,
-    FLAG_BASE: tl.constexpr,
-    SIGNAL_STRIDE_C: tl.constexpr,
-    SELF_COMBINE_SLOT: tl.constexpr,
-    META_SLOT: tl.constexpr,
-    SHARED_OUT_BASE: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    SCATTER_READY_BASE: tl.constexpr,
-    SKIP_REMOTE_OWNERS: tl.constexpr,
-    ts_row,
-    TIMING: tl.constexpr,
-):
-    """P9 Reduce aligned with AscendC ReduceGeneric<FuseShared>.
-
-    Each token waits the exact Combine CV-ready slot for every routed row (self
-    rows are copied by disjoint parallel workers and may complete out of
-    order), then waits the SharedGmm2 completion counter of its M256 group.
-    There is no global per-peer combine barrier: tokens whose routed+shared
-    inputs are already ready proceed independently, matching AscendC's
-    per-token dependency scan.  With ``SKIP_REMOTE_OWNERS`` remote CombineSend
-    owner slices are redistributed across the remaining vector workers; when
-    disabled all vector workers finalize their own contiguous slices.
-    """
-    if TIMING:
-        _fused_phase_stamp(ts_row, 27)
-    # Acquire the route summary and scatter tables before reading
-    # scatter_map/bucket_offsets.  The scatter bucket flags are signaled after
-    # their MTE-clean writes; the metadata epoch covers leader-written tables.
-    meta_tok = _wait_epoch(
-        pipe_flags + META_SLOT * SIGNAL_STRIDE_C, epoch
-    )
-    meta_chain = dl.consume_token(tl.full((), 0, tl.int32), meta_tok)
-    scat_tok = dl.wait(
-        pipe_flags + SCATTER_READY_BASE * SIGNAL_STRIDE_C,
-        P * L,
-        "sys",
-        "acquire",
-        waitValue=epoch,
-    )
-    chain = dl.consume_token(meta_chain, scat_tok)
-    scat_ptr = dl.consume_token(scatter_map, chain)
-    bkt_ptr = dl.consume_token(bucket_offsets, chain)
-    if TIMING:
-        _fused_phase_stamp(ts_row, 28)
-
-    if (pid == 0) & (ADD_STATS != 0):
-        for i in range(L):
-            current = tl.load(stats + i)
-            delta = tl.load(counts + i).to(tl.int32)
-            tl.store(stats + i, current + delta)
-
-    BH: tl.constexpr = 1024
-    CV_ROWS: tl.constexpr = 256
-    h_tiles = tl.cdiv(H, BH)
-    n_groups_s = tl.cdiv(B, 256)
-    n_tiles_h = tl.cdiv(H, 256)
-    max_cv = tl.cdiv(B * K, CV_ROWS).to(tl.int32)
-    # [5P+1, +P*max_cv) is Dispatch CV ready; Combine CV slots follow it.
-    CV_FLAG_BASE = FLAG_BASE + 3 * P + 1 + P * max_cv
-    # Process the worker's own contiguous token slice, then pick up tokens
-    # from AIV1 remote-CombineSend owner slices (those blocks are busy with
-    # UDMA and would otherwise serialize a whole token slice after Combine).
-    # Extra tokens are spread finely so no worker's tail grows meaningfully.
-    if P < GRID:
-        if SKIP_REMOTE_OWNERS:
-            blk_v = pid // 2
-            sub_v = pid & 1
-            remote_owner = (sub_v == 1) & (blk_v < P) & (blk_v != RANK)
-            prior = tl.minimum(blk_v, P)
-            prior = tl.where(RANK < tl.minimum(blk_v, P), prior - 1, prior)
-            active_w = pid - prior
-            ACTIVE_N: tl.constexpr = GRID - (P - 1)
-            own_lo = (pid * B) // GRID
-            own_hi = ((pid + 1) * B) // GRID
-            own_lo = tl.where(remote_owner, 0, own_lo)
-            own_hi = tl.where(remote_owner, 0, own_hi)
-            for b in range(own_lo, own_hi):
-                _fused_finalize_token(
-                    b, returned, scat_ptr, topk_idx, bkt_ptr, topk_weights,
-                    shared_out, out_y, flags, pipe_flags,
-                    B, H, epoch, routed_scale, chain,
-                    L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
-                    SIGNAL_STRIDE_C, SHARED_OUT_BASE,
-                    CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h, h_tiles,
-                )
-            if remote_owner == 0:
-                for eb in range(0, P):
-                    if eb != RANK:
-                        ex_pid = 2 * eb + 1
-                        ex_lo = (ex_pid * B) // GRID
-                        ex_hi = ((ex_pid + 1) * B) // GRID
-                        for t in range(ex_lo + active_w, ex_hi, ACTIVE_N):
-                            _fused_finalize_token(
-                                t, returned, scat_ptr, topk_idx, bkt_ptr,
-                                topk_weights, shared_out, out_y, flags,
-                                pipe_flags, B, H, epoch, routed_scale, chain,
-                                L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
-                                SIGNAL_STRIDE_C, SHARED_OUT_BASE,
-                                CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h,
-                                h_tiles,
-                            )
-        else:
-            b_lo = (pid * B) // GRID
-            b_hi = ((pid + 1) * B) // GRID
-            for b in range(b_lo, b_hi):
-                _fused_finalize_token(
-                    b, returned, scat_ptr, topk_idx, bkt_ptr, topk_weights,
-                    shared_out, out_y, flags, pipe_flags,
-                    B, H, epoch, routed_scale, chain,
-                    L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
-                    SIGNAL_STRIDE_C, SHARED_OUT_BASE,
-                    CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h, h_tiles,
-                )
-    else:
-        b_lo = (pid * B) // GRID
-        b_hi = ((pid + 1) * B) // GRID
-        for b in range(b_lo, b_hi):
-            _fused_finalize_token(
-                b, returned, scat_ptr, topk_idx, bkt_ptr, topk_weights,
-                shared_out, out_y, flags, pipe_flags,
-                B, H, epoch, routed_scale, chain,
-                L, K, S, TOPK_WEIGHTS_TYPE, SCALE_ROUTED,
-                SIGNAL_STRIDE_C, SHARED_OUT_BASE,
-                CV_FLAG_BASE, max_cv, n_groups_s, n_tiles_h, h_tiles,
-            )
-
-
-# ---------------------------------------------------------------------------
-# P10: terminal cleanup
-# ---------------------------------------------------------------------------
-
-
-@triton.jit
-def _fused_zero_pipe_flags(pipe_flags, num_slots, pid, GRID: tl.constexpr):
-    BLOCK: tl.constexpr = 128
-    offs = tl.arange(0, BLOCK)
-    for base in range(pid * BLOCK, num_slots, GRID * BLOCK):
-        idx = base + offs
-        tl.store(
-            pipe_flags + idx * 16,
-            0,
-            mask=idx < num_slots,
-        )
-
-
-@triton.jit
-def _fused_drain_shared_ub_free(
-    B,
-    I_S,
-    S,
-    pid,
-    GRID: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    SHARED_UB_FREE_EVENT: tl.constexpr,
-):
-    """Consume the last shared GMM1 free credit at terminal join.
-
-    There is a single shared FIX UB slot, so a block has at most one pending
-    shared UB_free credit after the last physical tile.
-    """
-    GROUP_M: tl.constexpr = 256
-    n_groups = tl.cdiv(B, GROUP_M).to(tl.int32)
-    n_g1_tiles = tl.cdiv(I_S, 256).to(tl.int32)
-    residue = tl.full((), GRID - 1, tl.int32) - pid.to(tl.int32)
-    has_work = tl.full((), 0, tl.int32)
-    for s in range(S):
-        for group in range(0, n_groups):
-            base_tile = group * n_g1_tiles
-            first_tile = ((residue + GRID - (base_tile % GRID)) % GRID).to(tl.int32)
-            if first_tile < n_g1_tiles:
-                has_work = 1
-    if has_work != 0:
-        ext.sync_block_wait(
-            "vector", "cube", SHARED_UB_FREE_EVENT,
-            ext.PIPE.PIPE_MTE3, ext.PIPE.PIPE_FIX,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Kernel entry: phase orchestration
-# ---------------------------------------------------------------------------
-
-
-@triton.jit(do_not_specialize=[
-    "B", "H", "I_R", "I_S", "S", "host_epoch", "limit", "routed_scale",
-    "ADD_STATS",
-])
+@tla.jit(
+    do_not_specialize=[
+        "B",
+        "H",
+        "I_R",
+        "I_S",
+        "I_S_PAD",
+        "B_CAP",
+        "S",
+        "host_epoch",
+        "limit",
+        "routed_scale",
+        "ADD_STATS",
+        "TOTAL_FLAG_SLOTS",
+    ]
+)
 def _fused_megamoe_kernel(
     # inputs / outputs
     x_in,
@@ -3217,7 +282,7 @@ def _fused_megamoe_kernel(
     topk_weights,
     out_y,
     stats,
-    # symmetric buffer
+    # symmetric buffers
     count_matrix,
     recv_x,
     recv_sf,
@@ -3244,11 +309,11 @@ def _fused_megamoe_kernel(
     routed_out,
     act_fp8,
     act_sf,
-    shared_gate_up,  # legacy workspace kept in the ABI; direct-UB path unused
+    shared_gate_up,
     shared_act_fp8,
     shared_act_sf,
     shared_out,
-    # metadata tables
+    # metadata tables / scratch
     recv_counts,
     expert_offsets,
     source_offsets,
@@ -3261,21 +326,32 @@ def _fused_megamoe_kernel(
     bucket_routes,
     expert_counts,
     mblock_offsets,
-    scratch,  # legacy workspace kept in the ABI; scalar scatter needs none
+    scratch,
     hist_partial,
-    # optional SYS_CNT phase timestamp table [3 * GRID, TS_SLOTS]
+    slot_table,
     ts_ptr,
+    staging_fp8,
+    staging_x_u8,
+    staging_sf,
+    staging_idx,
+    staging_w,
+    recv_x_u8,
+    returned_u8,
+    routed_out_u8,
     # runtime scalars
     B,
     H,
     I_R,
     I_S,
+    I_S_PAD,
+    B_CAP,
     S,
     host_epoch,
     limit,
     routed_scale,
     ADD_STATS,
-    # constexpr geometry
+    TOTAL_FLAG_SLOTS,
+    # constexpr geometry / protocol
     TOPK_WEIGHTS_TYPE: tl.constexpr,
     SCALE_ROUTED: tl.constexpr,
     RANK: tl.constexpr,
@@ -3284,453 +360,1652 @@ def _fused_megamoe_kernel(
     K: tl.constexpr,
     BF16_INPUT: tl.constexpr,
     GRID: tl.constexpr,
-    TILE_BN: tl.constexpr,
-    TILE_BK_G1: tl.constexpr,
-    TILE_BK_G2: tl.constexpr,
-    TILE_BK_S2: tl.constexpr,
-    BLOCK_SLOTS: tl.constexpr,
-    FLAG_META: tl.constexpr,
-    FLAG_DISPATCH: tl.constexpr,
-    FLAG_COMBINE: tl.constexpr,
-    PARALLEL_SCATTER: tl.constexpr,  # legacy flag; scatter is always bucket-parallel
-    MAX_MBLOCKS: tl.constexpr,
-    MAX_SHARED_MBLOCKS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK1: tl.constexpr,
+    BK2: tl.constexpr,
     ROUTED_STRIDE: tl.constexpr,
-    PARALLEL_HISTOGRAM: tl.constexpr,
-    PACK_H_TILES: tl.constexpr,
-    RELAY_SLOTS: tl.constexpr,
-    TS_SLOTS: tl.constexpr,
+    MAX_MBLOCKS: tl.constexpr,
     TIMING: tl.constexpr,
-    # Per-module worker layout (see FusedWorkerConfig).
-    SCATTER_INCLUDE_AIV0: tl.constexpr,
-    SCATTER_INCLUDE_AIV1: tl.constexpr,
-    SCATTER_AIV0_START: tl.constexpr,
-    SCATTER_AIV1_START: tl.constexpr,
-    SCATTER_WORKERS: tl.constexpr,
-    PACK_INCLUDE_AIV0: tl.constexpr,
-    PACK_INCLUDE_AIV1: tl.constexpr,
-    PACK_AIV0_START: tl.constexpr,
-    PACK_AIV1_START: tl.constexpr,
-    PACK_WORKERS: tl.constexpr,
-    ROUTE_TABLE_WORKERS: tl.constexpr,
-    SELF_COPY_WORKERS: tl.constexpr,
-    FINALIZE_SKIP_REMOTE_OWNERS: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    ts_cube_row = ts_ptr + (pid * 3) * TS_SLOTS
     STRIDE: tl.constexpr = 16
     GRID_V: tl.constexpr = GRID * 2
-    E_TOTAL: tl.constexpr = P * L
-    G2_BASE: tl.constexpr = MAX_MBLOCKS
-    SHARED_BASE: tl.constexpr = 2 * MAX_MBLOCKS
-    SHARED_OUT_BASE: tl.constexpr = SHARED_BASE + MAX_SHARED_MBLOCKS
-    META_SLOT: tl.constexpr = SHARED_OUT_BASE + MAX_SHARED_MBLOCKS
-    LOCAL_DISPATCH_SLOT: tl.constexpr = META_SLOT + 1
-    SELF_COMBINE_SLOT: tl.constexpr = LOCAL_DISPATCH_SLOT + 1
-    PACK_READY_BASE: tl.constexpr = SELF_COMBINE_SLOT + 1
-    PACK_READY_SLOTS: tl.constexpr = E_TOTAL * PACK_H_TILES
-    SCATTER_READY_BASE: tl.constexpr = PACK_READY_BASE + PACK_READY_SLOTS
-    TABLE_SRC_READY_BASE: tl.constexpr = SCATTER_READY_BASE + E_TOTAL
-    TABLE_DST_READY_BASE: tl.constexpr = TABLE_SRC_READY_BASE + P
-    ROUTED_RELAY_BASE: tl.constexpr = TABLE_DST_READY_BASE + P
-    SHARED_RELAY_BASE: tl.constexpr = ROUTED_RELAY_BASE + RELAY_SLOTS
-    PIPE_SLOT_COUNT: tl.constexpr = SHARED_RELAY_BASE + RELAY_SLOTS
-    # Symmetric flags layout (matches TritonSymmBuffer/config):
-    #   stage flags [0, 3P), p0 [3P, 4P), p1 [4P, 5P), epoch [5P],
-    #   Dispatch CV ready [5P+1, +P*max_cv), Combine CV ready follows it.
-    P0_BASE: tl.constexpr = FLAG_COMBINE + P
-    P1_BASE: tl.constexpr = P0_BASE + P
-    EPOCH_SLOT: tl.constexpr = P1_BASE + P
-    DISP_CV_BASE: tl.constexpr = EPOCH_SLOT + 1
-    G2_EVENT: tl.constexpr = 13
-    SHARED_G2_EVENT: tl.constexpr = 10
-    UB_READY_EVENT: tl.constexpr = 8
-    UB_FREE_EVENT: tl.constexpr = 9
-    SHARED_UB_READY_EVENT: tl.constexpr = 12
-    SHARED_UB_FREE_EVENT: tl.constexpr = 14
-    UB_HALF_M: tl.constexpr = 64
-    SHARED_HALF_M: tl.constexpr = 64
+    P0_BASE: tl.constexpr = 3 * P
+    P1_BASE: tl.constexpr = 4 * P
+    EPOCH_SLOT: tl.constexpr = 5 * P
+    P6_BASE: tl.constexpr = 5 * P + 1
+    RED_CHUNK: tl.constexpr = 1024
 
-    # P0 Prologue / Epoch: read the persistent device generation bypassing any
-    # stale host-side value, and advance it monotonically.  max(host_epoch,
-    # device_epoch + 1) keeps standalone metadata/dispatch/combine epochs (which
-    # advance the host value) consistent while still making ACLGraph replay
-    # progress without host participation.
-    _epoch_dev = tl.load(
-        flags + EPOCH_SLOT * STRIDE, volatile=True
-    ).to(tl.int32)
-    epoch = tl.maximum(
-        host_epoch.to(tl.int32), _epoch_dev + 1
-    ).to(tl.int32)
-    max_cv_cur = tl.cdiv(B * K, 256).to(tl.int32)
+    # ---- on-chip buffers (UB reused across phases; L1/L0C for Cube) ----
+    ub_gateup0 = tla.alloc((128, 256), tl.bfloat16, space="ub")
+    ub_gateup1 = tla.alloc((128, 256), tl.bfloat16, space="ub")
+    ug0_flat = tla.reshape(ub_gateup0, (128 * 256,))
+    ug1_flat = tla.reshape(ub_gateup1, (128 * 256,))
+    ep_quant = tla.alloc((128, 128), tl.float8e4nv, space="ub")
+    epq_flat = tla.reshape(ep_quant, (128 * 128,))
+    ep_scale = tla.alloc((128, 32), tl.uint8, space="ub")
+    ep_scale_flat = tla.reshape(ep_scale, (128 * 32,))
+    ep_w_ub = tla.alloc((128,), tl.float32, space="ub")
+    x_bf_ub = tla.alloc((1024,), tl.bfloat16, space="ub")
+    x_quant_ub = tla.alloc((1024,), tl.float8e4nv, space="ub")
+    x_scale_ub = tla.alloc((64,), tl.uint8, space="ub")
+    copy_u8 = tla.alloc((8192,), tl.uint8, space="ub")
+    meta_ub = tla.alloc((1024,), tl.int32, space="ub")
+    red_acc_ub = tla.alloc((1024,), tl.float32, space="ub")
+    red_row_ub = tla.alloc((1024,), tl.bfloat16, space="ub")
+    red_out_ub = tla.alloc((1024,), tl.bfloat16, space="ub")
 
-    # Fixpipe UB slots: routed GMM1 is double-buffered, shared GMM1 uses a
-    # single slot.  BF16 fixpipe pre-quant keeps the total UB footprint low
-    # enough to avoid overlapping ACLSHMEM's reserved staging area (188 KiB).
-    ub_gate0 = bl.alloc(tl.bfloat16, [UB_HALF_M, TILE_BN], ext.ascend_address_space.UB)
-    ub_up0 = bl.alloc(tl.bfloat16, [UB_HALF_M, TILE_BN], ext.ascend_address_space.UB)
-    ub_gate1 = bl.alloc(tl.bfloat16, [UB_HALF_M, TILE_BN], ext.ascend_address_space.UB)
-    ub_up1 = bl.alloc(tl.bfloat16, [UB_HALF_M, TILE_BN], ext.ascend_address_space.UB)
-    shared_ub_gate = bl.alloc(
-        tl.bfloat16, [SHARED_HALF_M, TILE_BN], ext.ascend_address_space.UB
-    )
-    shared_ub_up = bl.alloc(
-        tl.bfloat16, [SHARED_HALF_M, TILE_BN], ext.ascend_address_space.UB
-    )
+    l1_a1 = tla.alloc((BK1 // 32, BM // 16, 16, 32), tl.float8e4nv, space="l1")
+    l1_b1 = tla.alloc((BN // 32, BK1 // 16, 16, 32), tl.float8e4nv, space="l1")
+    l1_sa1 = tla.alloc((BM // 16, BK1 // 64, 16, 2), tl.uint8, space="l1")
+    l1_sb1 = tla.alloc((BN // 16, BK1 // 64, 16, 2), tl.uint8, space="l1")
+    l1_a2 = tla.alloc((BK2 // 32, BM // 16, 16, 32), tl.float8e4nv, space="l1")
+    l1_b2 = tla.alloc((BN // 32, BK2 // 16, 16, 32), tl.float8e4nv, space="l1")
+    l1_sa2 = tla.alloc((BM // 16, BK2 // 64, 16, 2), tl.uint8, space="l1")
+    l1_sb2 = tla.alloc((BN // 16, BK2 // 64, 16, 2), tl.uint8, space="l1")
+    acc = tla.alloc((BN // 16, BM // 16, 16, 16), tl.float32, space="l0c")
 
-    if TIMING:
-        with ext.scope(core_mode="vector", disable_auto_sync=True):
-            _fused_vec_stamp(ts_ptr, pid, 0, TS_SLOTS)
-        with ext.scope(core_mode="cube", disable_auto_sync=True):
-            _fused_cube_stamp(ts_ptr, pid, 0, TS_SLOTS)
+    # ------------------------------------------------------------------
+    # P0: epoch + local symmetric-flag reset + phase-0 start handshake
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        vpid = (tla.program_id(0) * 2 + tla.sub_block_id()).to(tl.int32)
+        dev_epoch = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch0 = tl.maximum(host_epoch.to(tl.int32), dev_epoch + 1)
+        for i in tla.range(vpid, TOTAL_FLAG_SLOTS, GRID_V):
+            if ((i < P0_BASE) | (i >= P1_BASE)) & (i != EPOCH_SLOT):
+                tla.store_scalar(tla.view(flags + i * STRIDE, (1,)), 0)
+    tla.sync.sync_all(True)
+    with tla.scope.vector():
+        dev_epoch1 = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch1 = tl.maximum(host_epoch.to(tl.int32), dev_epoch1 + 1)
+        if (tla.program_id(0) == 0) & (tla.sub_block_id() == 0):
+            for peer in tla.range(P):
+                if peer != RANK:
+                    sh.signal_op(
+                        flags + (P0_BASE + RANK) * STRIDE,
+                        epoch1,
+                        sh.ACLSHMEM_SIGNAL_SET,
+                        peer,
+                    )
+        for peer in tla.range(P):
+            if peer != RANK:
+                sh.signal_wait_until(flags + (P0_BASE + peer) * STRIDE, sh.ACLSHMEM_CMP_EQ, epoch1)
+    tla.sync.sync_all(True)
 
-    # P1 ResetInvocationFlags (AIV-only) + publication of phase0 start.
-    with ext.scope(core_mode="vector"):
-        _comb_cv_base_reset = DISP_CV_BASE + P * max_cv_cur
-        _fused_reset_symmetric_flags(
-            flags, max_cv_cur,
-            pid * 2 + ext.sub_vec_id(), GRID_V, P,
-            FLAG_COMBINE, P1_BASE, DISP_CV_BASE, _comb_cv_base_reset, STRIDE,
-        )
-        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-    ext.sync_block_all("all_vector", 1)
-    with ext.scope(core_mode="vector"):
-        if pid == 0:
-            if ext.sub_vec_id() == 0:
-                for peer in range(P):
-                    if peer != RANK:
-                        # Publish this rank's phase0 start on the peer's window:
-                        # peers wait local p0[RANK] before writing to us.
-                        dl.notify(
-                            flags + (P0_BASE + RANK) * STRIDE,
-                            peer,
-                            signal=epoch,
-                            sig_op="set",
+    # ------------------------------------------------------------------
+    # P1: stage input into symmetric `returned` staging region
+    #   layout: [x_fp8 (B*H)] [x_sf] [topk_idx int32] [topk_weights fp32]
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        vpid = (tla.program_id(0) * 2 + tla.sub_block_id()).to(tl.int32)
+        H64 = H.to(tl.int64)
+        B64 = B.to(tl.int64)
+
+        if BF16_INPUT:
+            x_in_bf = x_in
+            for row in tla.range(vpid, B, GRID_V):
+                row64 = row.to(tl.int64)
+                for col in tla.range(0, H, 1024):
+                    n = tl.minimum(1024, H - col)
+                    tla.load_gm_to_ub(
+                        tla.view(x_in_bf + row64 * H64 + col, (n,)),
+                        tla.subview(x_bf_ub, (0,), (n,)),
+                    )
+                    with tla.scope.simd():
+                        mag_mask = tla.simd.vdup(0x7FFFFFFF, tl.uint32)
+                        first_group = tla.simd.pset(32, "VL32")
+                        second_group = tla.simd.vcmps(
+                            tla.simd.vci(0), 32, op=tla.simd.CMP.GE
                         )
-                        sh.quiet_lowlevel(peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA)
-
-    # P1: optional BF16 -> MXFP8 input quantization.
-    if BF16_INPUT:
-        with ext.scope(core_mode="vector"):
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 1, TS_SLOTS)
-            _fused_input_quant(
-                x_in, x_fp8_ws, x_sf_ws, B, H,
-                pid * 2 + ext.sub_vec_id(), GRID_V, QBM=8,
-            )
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 2, TS_SLOTS)
-        if TIMING:
-            with ext.scope(core_mode="vector", disable_auto_sync=True):
-                _fused_vec_stamp(ts_ptr, pid, 3, TS_SLOTS)
-        ext.sync_block_all("all", 0)
-        if TIMING:
-            with ext.scope(core_mode="vector", disable_auto_sync=True):
-                _fused_vec_stamp(ts_ptr, pid, 4, TS_SLOTS)
-
-    if BF16_INPUT:
-        x_rows = x_fp8_ws
-        x_sfs = x_sf_ws
-    else:
-        x_rows = x_in
-        x_sfs = x_sf_in
-
-    # P1: optional parallel route histogram.
-    if PARALLEL_HISTOGRAM:
-        with ext.scope(core_mode="vector"):
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 5, TS_SLOTS)
-            vpid = pid * 2 + ext.sub_vec_id()
-            _fused_metadata_hist_partial(
-                topk_idx, hist_partial, B, K,
-                vpid, GRID_V, E_TOTAL, BLOCK_SLOTS,
-            )
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 6, TS_SLOTS)
-        if TIMING:
-            with ext.scope(core_mode="vector", disable_auto_sync=True):
-                _fused_vec_stamp(ts_ptr, pid, 7, TS_SLOTS)
-        ext.sync_block_all("all_vector", 2)
-        if TIMING:
-            with ext.scope(core_mode="vector", disable_auto_sync=True):
-                _fused_vec_stamp(ts_ptr, pid, 8, TS_SLOTS)
-
-    # P3/P6 shared track: SharedGmm1 overlaps route/pack on Vector.
-    if S > 0:
-        with ext.scope(core_mode="cube", disable_auto_sync=True):
-            if TIMING:
-                _fused_cube_stamp(ts_ptr, pid, 15, TS_SLOTS)
-            _fused_shared_gmm1_cube(
-                x_rows, x_sfs, sw1_data, sw1_scale,
-                B, H, I_S, S, pid, GRID, TILE_BN, TILE_BK_G1,
-                SHARED_UB_READY_EVENT, SHARED_UB_FREE_EVENT,
-                shared_ub_gate, shared_ub_up,
-            )
-            if TIMING:
-                _fused_cube_stamp(ts_ptr, pid, 16, TS_SLOTS)
-
-    # P2/P3/P4 route exchange -> tables -> scatter -> Pack (all AIV workers).
-    with ext.scope(core_mode="vector"):
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 9, TS_SLOTS)
-        vpid = pid * 2 + ext.sub_vec_id()
-        if ext.sub_vec_id() == 0:
-            if pid == 0:
-                _fused_metadata_exchange(
-                    topk_idx, count_matrix, flags,
-                    recv_counts, expert_offsets, source_offsets,
-                    bucket_offsets, send_counts, send_dest_offsets,
-                    expert_counts, mblock_offsets, scratch,
-                    hist_partial, B, epoch, RANK, P, L, K,
-                    FLAG_META, P0_BASE, STRIDE, BLOCK_SLOTS,
-                    PARALLEL_HISTOGRAM, GRID_V, MAX_MBLOCKS,
-                )
-                sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-                sh.signal_op(
-                    pipe_flags + META_SLOT * STRIDE,
-                    epoch,
-                    sh.ACLSHMEM_SIGNAL_SET,
-                    RANK,
-                )
-        tok_meta = _wait_epoch(pipe_flags + META_SLOT * STRIDE, epoch)
-        count_ptr_meta = dl.consume_token(count_matrix, tok_meta)
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 10, TS_SLOTS)
-        _fused_route_tables(
-            count_ptr_meta, all_bucket_offsets, send_dest_offsets,
-            pipe_flags, epoch, RANK, P, L,
-            TABLE_SRC_READY_BASE, TABLE_DST_READY_BASE,
-            vpid, GRID_V, STRIDE, ROUTE_TABLE_WORKERS,
-        )
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 11, TS_SLOTS)
-        _fused_route_scatter(
-            topk_idx, bucket_offsets, send_counts,
-            scatter_map, route_pos, bucket_routes,
-            pipe_flags, epoch, B * K,
-            vpid, GRID_V, RANK, E_TOTAL,
-            SCATTER_READY_BASE, META_SLOT, STRIDE,
-            SCATTER_INCLUDE_AIV0, SCATTER_INCLUDE_AIV1,
-            SCATTER_AIV0_START, SCATTER_AIV1_START, SCATTER_WORKERS,
-        )
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 12, TS_SLOTS)
-            _fused_vec_stamp(ts_ptr, pid, 13, TS_SLOTS)
-        _fused_pack_ready_tiles(
-            x_rows, x_sfs, topk_weights, bucket_routes,
-            send_counts, bucket_offsets, source_offsets,
-            recv_x, recv_sf, recv_w,
-            packed_x, packed_sf, packed_w,
-            pipe_flags, epoch, H, K, TOPK_WEIGHTS_TYPE,
-            vpid, GRID_V, RANK, P, L,
-            PACK_READY_BASE, SCATTER_READY_BASE, PACK_H_TILES, STRIDE,
-            PACK_INCLUDE_AIV0, PACK_INCLUDE_AIV1,
-            PACK_AIV0_START, PACK_AIV1_START, PACK_WORKERS,
-        )
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 14, TS_SLOTS)
-
-    # P4 DispatchSend (AIV1 peer owner).
-    with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 1:
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 19, TS_SLOTS)
-            _fused_dispatch_send(
-                packed_x, packed_sf, packed_w,
-                recv_x, recv_sf, recv_w,
-                send_counts, bucket_offsets, send_dest_offsets,
-                pipe_flags, flags, epoch, H, B, pid, GRID, RANK, P, L, K,
-                TOPK_WEIGHTS_TYPE, FLAG_DISPATCH, P0_BASE, DISP_CV_BASE,
-                STRIDE,
-                LOCAL_DISPATCH_SLOT, META_SLOT, PACK_READY_BASE, PACK_H_TILES,
-                TABLE_DST_READY_BASE,
-                256 * 1024 * 1024, 256 * 1024 * 1024, 64 * 1024 * 1024,
-            )
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 20, TS_SLOTS)
-
-    # P6 shared activation epilogue (both AIV sub-blocks).
-    if S > 0:
-        with ext.scope(core_mode="vector", disable_auto_sync=True):
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 17, TS_SLOTS)
-            _fused_shared_gmm1_epilogue(
-                shared_act_fp8, shared_act_sf, pipe_flags, limit,
-                B, I_S, S, pid, GRID, TILE_BN, RANK, STRIDE,
-                SHARED_BASE, SHARED_RELAY_BASE, RELAY_SLOTS,
-                SHARED_UB_READY_EVENT, SHARED_UB_FREE_EVENT,
-                shared_ub_gate, shared_ub_up,
-            )
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 18, TS_SLOTS)
-
-    # P6/P7 unified routed compute: AIC runs the interleaved GMM1/GMM2
-    # M256-group task stream while paired AIVs consume FIX output and relay
-    # GMM2 completion in the same task order.
-    with ext.scope(core_mode="cube", disable_auto_sync=True):
-        if TIMING:
-            _fused_cube_stamp(ts_ptr, pid, 23, TS_SLOTS)
-        _fused_routed_cube_schedule(
-            recv_x, recv_sf, w1_data, w1_scale, w2_data, w2_scale,
-            routed_out, act_fp8, act_sf,
-            mblock_offsets, scratch,
-            recv_counts, source_offsets, all_bucket_offsets,
-            pipe_flags, flags, max_cv_cur,
-            epoch, H, I_R, pid,
-            GRID, TILE_BN, TILE_BK_G1, TILE_BK_G2, L, RANK, P, STRIDE,
-            FLAG_DISPATCH, DISP_CV_BASE, LOCAL_DISPATCH_SLOT,
-            META_SLOT, TABLE_SRC_READY_BASE,
-            UB_READY_EVENT, UB_FREE_EVENT, G2_EVENT, ROUTED_STRIDE,
-            MAX_MBLOCKS,
-            ub_gate0, ub_up0, ub_gate1, ub_up1,
-            ts_cube_row, TIMING,
-        )
-        if TIMING:
-            _fused_cube_stamp(ts_ptr, pid, 24, TS_SLOTS)
-    with ext.scope(core_mode="vector"):
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 25, TS_SLOTS)
-        _fused_routed_vector_schedule(
-            act_fp8, act_sf, recv_w, mblock_offsets, scratch,
-            pipe_flags, flags, limit, I_R, H, epoch, pid,
-            GRID, TILE_BN, L, TOPK_WEIGHTS_TYPE, RANK, P, STRIDE,
-            FLAG_DISPATCH, LOCAL_DISPATCH_SLOT, META_SLOT,
-            ROUTED_RELAY_BASE, RELAY_SLOTS,
-            UB_READY_EVENT, UB_FREE_EVENT, G2_EVENT,
-            G2_BASE, MAX_MBLOCKS,
-            ub_gate0, ub_up0, ub_gate1, ub_up1,
-        )
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 26, TS_SLOTS)
-
-    # P8 vector role work: AIV0 relays SharedGmm2 completion; AIV1 streams
-    # CombineSend back to each source rank.
-    with ext.scope(core_mode="vector"):
-        if ext.sub_vec_id() == 0:
-            if S > 0:
-                _fused_shared_gmm2_serialize(
-                    pipe_flags, B, H, S, pid, GRID, TILE_BN,
-                    SHARED_G2_EVENT, SHARED_OUT_BASE, STRIDE, RANK,
-                )
+                        exp8 = tla.simd.vdup(8, tl.uint32)
+                        inv255 = tla.simd.vdup(255, tl.uint32)
+                        for c in tla.range(0, n, 64):
+                            val = tla.simd.vcvt(
+                                tla.simd.vlds(x_bf_ub[c], dist="UNPK_B16"),
+                                tl.float32,
+                            )
+                            mag = tla.simd.vand(
+                                tla.simd.vbitcast(val, "u32"), mag_mask
+                            )
+                            peak0 = tla.simd.vdupv(
+                                tla.simd.vcmax(mag, mask=first_group)
+                            )
+                            peak1 = tla.simd.vdupv(
+                                tla.simd.vcmax(mag, mask=second_group)
+                            )
+                            exp0 = tla.simd.vshrs(peak0, 23)
+                            exp1 = tla.simd.vshrs(peak1, 23)
+                            sc0 = tla.simd.vsub(
+                                tla.simd.vmax(exp0, exp8), exp8
+                            )
+                            sc1 = tla.simd.vsub(
+                                tla.simd.vmax(exp1, exp8), exp8
+                            )
+                            sc0 = tla.simd.vsel(
+                                tla.simd.vcmps(
+                                    exp0, 255, op=tla.simd.CMP.EQ
+                                ),
+                                inv255,
+                                sc0,
+                            )
+                            sc1 = tla.simd.vsel(
+                                tla.simd.vcmps(
+                                    exp1, 255, op=tla.simd.CMP.EQ
+                                ),
+                                inv255,
+                                sc1,
+                            )
+                            tla.simd.vsts(
+                                x_scale_ub[(c // 32)],
+                                tla.simd.vpack(tla.simd.vpack(sc0)),
+                                dist="ONEPT_B8",
+                            )
+                            tla.simd.vsts(
+                                x_scale_ub[(c // 32) + 1],
+                                tla.simd.vpack(tla.simd.vpack(sc1)),
+                                dist="ONEPT_B8",
+                            )
+                            expv = tla.simd.vsel(
+                                first_group, exp0, exp1
+                            )
+                            scv = tla.simd.vsel(first_group, sc0, sc1)
+                            recip = tla.simd.vshls(
+                                tla.simd.vsub(
+                                    tla.simd.vdup(254, tl.uint32), scv
+                                ),
+                                23,
+                            )
+                            nonfinite = tla.simd.vcmps(
+                                expv, 255, op=tla.simd.CMP.EQ
+                            )
+                            recip = tla.simd.vsel(
+                                nonfinite,
+                                tla.simd.vdup(0x7FC00000, tl.uint32),
+                                recip,
+                            )
+                            scaled = tla.simd.vmul(
+                                val, tla.simd.vbitcast(recip, "f32")
+                            )
+                            bounded = tla.simd.vmins(
+                                tla.simd.vmaxs(scaled, -448.0), 448.0
+                            )
+                            fp8 = tla.simd.vcvt(
+                                bounded,
+                                tl.float8e4nv,
+                                round=tla.simd.ROUND.R,
+                            )
+                            words = tla.simd.vsel(
+                                nonfinite,
+                                tla.simd.vdup(0x7F, tl.uint32),
+                                tla.simd.vbitcast(fp8, "u32"),
+                            )
+                            tla.simd.vsts(
+                                x_quant_ub[c],
+                                tla.simd.vbitcast(words, "fp8e4nv"),
+                                dist="PK4_B32",
+                            )
+                    tla.store_ub_to_gm(
+                        tla.subview(x_quant_ub, (0,), (n,)),
+                        tla.view(
+                            staging_fp8 + row64 * H64 + col, (n,)
+                        ),
+                    )
+                    nsf = n // 32
+                    tla.store_ub_to_gm(
+                        tla.subview(x_scale_ub, (0,), (nsf,)),
+                        tla.view(
+                            staging_sf
+                            + row64 * (H64 // 32)
+                            + col // 32,
+                            (nsf,),
+                        ),
+                    )
         else:
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 29, TS_SLOTS)
-            _fused_combine_send(
-                routed_out, returned, recv_counts, source_offsets,
-                expert_offsets, mblock_offsets, all_bucket_offsets,
-                pipe_flags, flags, epoch, H, B, pid, GRID,
-                RANK, P, L, K, TILE_BN, G2_BASE, FLAG_COMBINE,
-                P0_BASE, P1_BASE, META_SLOT,
-                STRIDE, TABLE_SRC_READY_BASE, SELF_COMBINE_SLOT,
-                128 * 1024 * 1024, ROUTED_STRIDE,
-                SELF_COPY_WORKERS,
-            )
-            if TIMING:
-                _fused_vec_stamp(ts_ptr, pid, 30, TS_SLOTS)
+            x_in_fp8 = x_in
+            x_sf_u8 = x_sf_in
+            for row in tla.range(vpid, B, GRID_V):
+                row64 = row.to(tl.int64)
+                for col in tla.range(0, H, 16384):
+                    n = tl.minimum(16384, H - col)
+                    tla.load_gm_to_ub(
+                        tla.view(x_in_fp8 + row64 * H64 + col, (n,)),
+                        tla.subview(epq_flat, (0,), (n,)),
+                    )
+                    tla.store_ub_to_gm(
+                        tla.subview(epq_flat, (0,), (n,)),
+                        tla.view(
+                            staging_fp8 + row64 * H64 + col, (n,)
+                        ),
+                    )
+                for col in tla.range(0, H // 32, 4096):
+                    n = tl.minimum(4096, H // 32 - col)
+                    tla.load_gm_to_ub(
+                        tla.view(
+                            x_sf_u8 + row64 * (H64 // 32) + col,
+                            (n,),
+                        ),
+                        tla.subview(ep_scale_flat, (0,), (n,)),
+                    )
+                    tla.store_ub_to_gm(
+                        tla.subview(ep_scale_flat, (0,), (n,)),
+                        tla.view(
+                            staging_sf + row64 * (H64 // 32) + col, (n,)
+                        ),
+                    )
 
-    # P9 Finalize / Reduce (overlaps remaining Cube work).
-    with ext.scope(core_mode="vector"):
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 35, TS_SLOTS)
-        ts_vec_row = ts_ptr + (pid * 3 + 1 + ext.sub_vec_id()) * TS_SLOTS
-        if P < GRID:
-            skip_fin = (
-                (ext.sub_vec_id() == 1)
-                & (pid < P)
-                & (pid != RANK)
-                & FINALIZE_SKIP_REMOTE_OWNERS
-            )
-            if skip_fin == 0:
-                _fused_finalize(
-                    returned, scatter_map, topk_idx, bucket_offsets,
-                    topk_weights, shared_out,
-                    out_y, expert_counts, stats, flags, pipe_flags,
-                    B, H, epoch, limit, routed_scale,
-                    pid * 2 + ext.sub_vec_id(), GRID_V,
-                    RANK, P, L, K, S,
-                    TOPK_WEIGHTS_TYPE, SCALE_ROUTED, ADD_STATS, FLAG_COMBINE, STRIDE,
-                    SELF_COMBINE_SLOT, META_SLOT, SHARED_OUT_BASE, TILE_BN,
-                    SCATTER_READY_BASE, FINALIZE_SKIP_REMOTE_OWNERS,
-                    ts_vec_row, TIMING,
+        num_slots_stage = B * K
+        n_chunks = (num_slots_stage + 1023) // 1024
+        for chunk in tla.range(vpid, n_chunks, GRID_V):
+            base_s = chunk * 1024
+            n_s = tl.minimum(1024, num_slots_stage - base_s)
+            for j in tla.range(n_s):
+                s_idx = base_s + j
+                ev = tla.load_scalar(
+                    tla.view(topk_idx + s_idx, (1,))
+                ).to(tl.int32)
+                wv = tla.load_scalar(
+                    tla.view(topk_weights + s_idx, (1,))
+                ).to(tl.float32)
+                tla.store_scalar(tla.subview(meta_ub, (j,), (1,)), ev)
+                tla.store_scalar(
+                    tla.subview(red_acc_ub, (j,), (1,)), wv
                 )
-        else:
-            _fused_finalize(
-                returned, scatter_map, topk_idx, bucket_offsets,
-                topk_weights, shared_out,
-                out_y, expert_counts, stats, flags, pipe_flags,
-                B, H, epoch, limit, routed_scale,
-                pid * 2 + ext.sub_vec_id(), GRID_V,
-                RANK, P, L, K, S,
-                TOPK_WEIGHTS_TYPE, SCALE_ROUTED, ADD_STATS, FLAG_COMBINE, STRIDE,
-                SELF_COMBINE_SLOT, META_SLOT, SHARED_OUT_BASE, TILE_BN,
-                SCATTER_READY_BASE, FINALIZE_SKIP_REMOTE_OWNERS,
-                ts_vec_row, TIMING,
-            )
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 36, TS_SLOTS)
-
-    # P8 SharedGmm2 Cube after the interleaved routed compute stream.
-    with ext.scope(core_mode="cube"):
-        if TIMING:
-            if S > 0:
-                _fused_cube_stamp(ts_ptr, pid, 33, TS_SLOTS)
-        _fused_shared_gmm2_cube(
-            shared_act_fp8, shared_act_sf, sw2_data, sw2_scale,
-            shared_out, B, H, I_S, S, pid, pipe_flags,
-            GRID, TILE_BN, TILE_BK_S2,
-            SHARED_BASE, STRIDE, SHARED_G2_EVENT,
-        )
-        if S > 0:
-            _fused_drain_shared_ub_free(
-                B, I_S, S, pid, GRID, TILE_BN, SHARED_UB_FREE_EVENT
-            )
-        if TIMING:
-            if S > 0:
-                _fused_cube_stamp(ts_ptr, pid, 34, TS_SLOTS)
-            _fused_cube_stamp(ts_ptr, pid, 37, TS_SLOTS)
-
-    if TIMING:
-        with ext.scope(core_mode="vector", disable_auto_sync=True):
-            _fused_vec_stamp(ts_ptr, pid, 37, TS_SLOTS)
-
-    # P10 terminal local join, phase1-finished observe, epoch commit, then the
-    # second local join so all Cube/Vector cores return with the new epoch
-    # generation visible.  Distributed pipe_flags are reset after the join so
-    # the next invocation starts from a clean local counter state.
-    ext.sync_block_all("all", 5)
-    with ext.scope(core_mode="vector"):
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 38, TS_SLOTS)
-        _fused_zero_pipe_flags(
-            pipe_flags, PIPE_SLOT_COUNT,
-            pid * 2 + ext.sub_vec_id(), GRID_V,
-        )
-        # Observe phase1 finished from every peer (and local self completion):
-        # each producer publishes p1[rank] only after all Combine CVs to this
-        # source are quiet.  Waiting here closes the reuse loop for symmetric
-        # receive/returned buffers before the next invocation.
-        p1_chain = tl.full((), 0, tl.int32)
-        for owner in range(P):
-            tok_p1 = _wait_epoch(
-                flags + (P1_BASE + owner) * STRIDE, epoch
-            )
-            p1_chain = dl.consume_token(p1_chain, tok_p1)
-        if pid == 0:
-            if ext.sub_vec_id() == 0:
-                sh.signal_op(
-                    flags + EPOCH_SLOT * STRIDE,
-                    epoch.to(tl.int32),
-                    sh.ACLSHMEM_SIGNAL_SET,
-                    RANK,
+            if n_s > 0:
+                tla.store_ub_to_gm(
+                    tla.subview(meta_ub, (0,), (n_s,)),
+                    tla.view(staging_idx + base_s, (n_s,)),
                 )
-                sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
-        if TIMING:
-            _fused_vec_stamp(ts_ptr, pid, 39, TS_SLOTS)
-    ext.sync_block_all("all", 6)
-    if TIMING:
-        with ext.scope(core_mode="cube", disable_auto_sync=True):
-            _fused_cube_stamp(ts_ptr, pid, 38, TS_SLOTS)
-            _fused_cube_stamp(ts_ptr, pid, 39, TS_SLOTS)
+                tla.store_ub_to_gm(
+                    tla.subview(red_acc_ub, (0,), (n_s,)),
+                    tla.view(staging_w + base_s, (n_s,)),
+                )
+        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P2: metadata-ready publication + AIV0 route histogram (counts)
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        dev_epoch2 = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch2 = tl.maximum(host_epoch.to(tl.int32), dev_epoch2 + 1)
+        if (pid == 0) & (sub == 0):
+            for peer in tla.range(P):
+                if peer != RANK:
+                    sh.signal_op(
+                        flags + (0 * P + RANK) * STRIDE,
+                        epoch2,
+                        sh.ACLSHMEM_SIGNAL_SET,
+                        peer,
+                    )
+        if sub == 0:
+            chain = tl.full((), 0, tl.int32)
+            for peer in tla.range(P):
+                if peer != RANK:
+                    tok = sh.signal_wait_until(
+                        flags + (0 * P + peer) * STRIDE,
+                        sh.ACLSHMEM_CMP_EQ,
+                        epoch2,
+                    )
+                    chain = dl.consume_token(chain, tok)
+            idx_acq = dl.consume_token(staging_idx, chain)
+            num_slots = B * K
+            for le in tla.range(pid, L, GRID):
+                expert_global = RANK * L + le
+                for src in tla.range(P):
+                    r_idx = dl.symm_at(idx_acq, src.to(tl.int32))
+                    cnt = tl.full((), 0, tl.int64)
+                    for base in tla.range(0, num_slots, 1024):
+                        n = tl.minimum(1024, num_slots - base)
+                        tla.load_gm_to_ub(
+                            tla.view(r_idx + base, (n,)),
+                            tla.subview(meta_ub, (0,), (n,)),
+                        )
+                        for j in tla.range(n):
+                            jv = tla.load_scalar(
+                                tla.subview(meta_ub, (j,), (1,))
+                            )
+                            cnt = cnt + (jv == expert_global).to(tl.int64)
+                    tla.store_scalar(
+                        tla.view(
+                            recv_counts + src * L + le, (1,)
+                        ),
+                        cnt,
+                    )
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P3: prefix tables, cumulative stats, M256 task table (AIV0 leader)
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        if (pid == 0) & (sub == 0):
+            total = tl.full((), 0, tl.int64)
+            gidx = tl.full((), 0, tl.int64)
+            for le in tla.range(L):
+                le_total = tl.full((), 0, tl.int64)
+                src_acc = total
+                for src in tla.range(P):
+                    cnt = tla.load_scalar(
+                        tla.view(recv_counts + src * L + le, (1,))
+                    ).to(tl.int64)
+                    tla.store_scalar(
+                        tla.view(
+                            source_offsets + le * P + src, (1,)
+                        ),
+                        src_acc,
+                    )
+                    src_acc = src_acc + cnt
+                    le_total = le_total + cnt
+                tla.store_scalar(
+                    tla.view(expert_counts + le, (1,)), le_total
+                )
+                tla.store_scalar(
+                    tla.view(expert_offsets + le, (1,)), total
+                )
+                if ADD_STATS != 0:
+                    old_stat = tla.load_scalar(
+                        tla.view(stats + le, (1,))
+                    ).to(tl.int32)
+                    tla.store_scalar(
+                        tla.view(stats + le, (1,)),
+                        old_stat + le_total.to(tl.int32),
+                    )
+                tla.store_scalar(
+                    tla.view(mblock_offsets + le, (1,)), gidx
+                )
+                n_groups = (le_total + BM - 1) // BM
+                for grp in tla.range(n_groups):
+                    rem_rows = le_total - grp * BM
+                    rows_t = tl.minimum(rem_rows, BM)
+                    row_start_t = total + grp * BM
+                    tla.store_scalar(
+                        tla.view(scratch + gidx, (1,)), le.to(tl.int64)
+                    )
+                    tla.store_scalar(
+                        tla.view(
+                            scratch + MAX_MBLOCKS + gidx, (1,)
+                        ),
+                        row_start_t,
+                    )
+                    tla.store_scalar(
+                        tla.view(
+                            scratch + 2 * MAX_MBLOCKS + gidx, (1,)
+                        ),
+                        rows_t,
+                    )
+                    gidx = gidx + 1
+                total = total + le_total
+            tla.store_scalar(
+                tla.view(expert_offsets + L, (1,)), total
+            )
+            tla.store_scalar(
+                tla.view(mblock_offsets + L, (1,)), gidx
+            )
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P4: stable source-major route slot table fill
+    #     slot_table[row] = (src_rank << 24) | source_route_slot
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        if sub == 0:
+            num_slots = B * K
+            for le in tla.range(pid, L, GRID):
+                expert_global = RANK * L + le
+                for src in tla.range(P):
+                    cnt = tla.load_scalar(
+                        tla.view(recv_counts + src * L + le, (1,))
+                    ).to(tl.int64)
+                    if cnt > 0:
+                        base_row = tla.load_scalar(
+                            tla.view(
+                                source_offsets + le * P + src, (1,)
+                            )
+                        ).to(tl.int64)
+                        r_idx = dl.symm_at(
+                            staging_idx, src.to(tl.int32)
+                        )
+                        run = tl.full((), 0, tl.int64)
+                        for base in tla.range(0, num_slots, 1024):
+                            n = tl.minimum(1024, num_slots - base)
+                            tla.load_gm_to_ub(
+                                tla.view(r_idx + base, (n,)),
+                                tla.subview(meta_ub, (0,), (n,)),
+                            )
+                            for j in tla.range(n):
+                                jv = tla.load_scalar(
+                                    tla.subview(meta_ub, (j,), (1,))
+                                )
+                                match = (jv == expert_global).to(tl.int32)
+                                if match != 0:
+                                    slot_flat = base + j
+                                    packed = (
+                                        (src.to(tl.int32) << 24)
+                                        | slot_flat.to(tl.int32)
+                                    )
+                                    tla.store_scalar(
+                                        tla.view(
+                                            slot_table + base_row + run,
+                                            (1,),
+                                        ),
+                                        packed,
+                                    )
+                                run = run + match.to(tl.int64)
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P5: AIV1 dispatch pull from peer symmetric staging into recv buffers
+    #     and route weights into recv_w.
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        dev_epoch5 = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch5 = tl.maximum(host_epoch.to(tl.int32), dev_epoch5 + 1)
+        if sub == 1:
+            chain = tl.full((), 0, tl.int32)
+            for peer in tla.range(P):
+                if peer != RANK:
+                    tok = sh.signal_wait_until(
+                        flags + (0 * P + peer) * STRIDE,
+                        sh.ACLSHMEM_CMP_EQ,
+                        epoch5,
+                    )
+                    chain = dl.consume_token(chain, tok)
+            idx_dep = dl.consume_token(staging_idx, chain)
+            sf_acq = dl.consume_token(staging_sf, chain)
+            w_acq = dl.consume_token(staging_w, chain)
+            recv_x_fp8 = recv_x
+            recv_sf_u8 = recv_sf
+            H64 = H.to(tl.int64)
+            total_rows = tla.load_scalar(
+                tla.view(expert_offsets + L, (1,))
+            ).to(tl.int64)
+            sf_cols = H // 32
+            sf_cols64 = sf_cols.to(tl.int64)
+            for r in tla.range(pid, total_rows.to(tl.int32), GRID):
+                r64 = r.to(tl.int64)
+                packed = tla.load_scalar(
+                    tla.view(slot_table + r64, (1,))
+                ).to(tl.int32)
+                src = (packed >> 24) & 0xFF
+                route_slot = (packed & 0xFFFFFF).to(tl.int64)
+                token = route_slot // K
+                src = src.to(tl.int32)
+                remote_x_base = dl.symm_at(staging_x_u8, src)
+                src_row = remote_x_base + token * H64
+                dst_row = recv_x_u8 + r64 * H64
+                for col in tla.range(0, H, 8192):
+                    n = tl.minimum(8192, H - col)
+                    tla.load_gm_to_ub(
+                        tla.view(src_row + col, (n,)),
+                        tla.subview(copy_u8, (0,), (n,)),
+                    )
+                    tla.store_ub_to_gm(
+                        tla.subview(copy_u8, (0,), (n,)),
+                        tla.view(dst_row + col, (n,)),
+                    )
+                remote_sf = dl.symm_at(sf_acq, src)
+                src_sf_row = remote_sf + token * sf_cols64
+                dst_sf_row = recv_sf_u8 + r64 * sf_cols64
+                for col in tla.range(0, sf_cols, 4096):
+                    n = tl.minimum(4096, sf_cols - col)
+                    tla.load_gm_to_ub(
+                        tla.view(src_sf_row + col, (n,)),
+                        tla.subview(ep_scale_flat, (0,), (n,)),
+                    )
+                    tla.store_ub_to_gm(
+                        tla.subview(ep_scale_flat, (0,), (n,)),
+                        tla.view(dst_sf_row + col, (n,)),
+                    )
+                remote_w = dl.symm_at(w_acq, src)
+                tla.load_gm_to_ub(
+                    tla.view(remote_w + route_slot, (1,)),
+                    tla.subview(ep_w_ub, (0,), (1,)),
+                )
+                wval = tla.load_scalar(
+                    tla.subview(ep_w_ub, (0,), (1,))
+                )
+                tla.store_scalar(
+                    tla.view(recv_w + r64, (1,)), wval
+                )
+        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    tla.sync.sync_all(True)
+
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        dev_epoch5b = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch5b = tl.maximum(host_epoch.to(tl.int32), dev_epoch5b + 1)
+        if (pid == 0) & (sub == 0):
+            for peer in tla.range(P):
+                if peer != RANK:
+                    sh.signal_op(
+                        flags + (1 * P + RANK) * STRIDE,
+                        epoch5b,
+                        sh.ACLSHMEM_SIGNAL_SET,
+                        peer,
+                    )
+        for peer in tla.range(P):
+            if peer != RANK:
+                sh.signal_wait_until(flags + (1 * P + peer) * STRIDE, sh.ACLSHMEM_CMP_EQ, epoch5b)
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P6: AIC Linear1 schedules (shared then routed), M256/N256,
+    #     direct FIX into paired AIV1 UB (two 128x256 stages).
+    # ------------------------------------------------------------------
+    with tla.scope.cube():
+        pid = tla.program_id(0)
+        H64 = H.to(tl.int64)
+        I_R64 = I_R.to(tl.int64)
+        I_S_PAD64 = I_S_PAD.to(tl.int64)
+        total_groups = tla.load_scalar(
+            tla.view(mblock_offsets + L, (1,))
+        ).to(tl.int32)
+        n_m_shared = (B + BM - 1) // BM
+        n_n_shared = I_S_PAD // 128
+        shared_tasks = S * n_m_shared * n_n_shared
+        n_n_r = I_R // 128
+        routed_tasks = total_groups * n_n_r
+        k_blocks = H // 32
+        k_blocks64 = k_blocks.to(tl.int64)
+        for task in tla.range(pid, shared_tasks, GRID):
+            per_s = n_m_shared * n_n_shared
+            s_idx = task // per_s
+            rem = task - s_idx * per_s
+            mg = rem // n_n_shared
+            nb = rem - mg * n_n_shared
+            row_start = mg.to(tl.int64) * BM
+            rows = tl.minimum(B - row_start.to(tl.int32), BM)
+            n0 = nb.to(tl.int32) * 128
+            half_width = I_S_PAD64
+            two_half = half_width * 2
+            acts_ptr = staging_fp8
+            acts_sf = staging_sf
+            w_row_base = sw1_data + s_idx.to(tl.int64) * H64 * two_half
+            ws_row_base = sw1_scale + s_idx.to(tl.int64) * two_half * k_blocks64
+            for k_ofs in tla.range(0, H, BK1):
+                k_ofs64 = k_ofs.to(tl.int64)
+                tla.load_gm_to_l1(
+                    tla.view(
+                        acts_ptr + row_start * H64 + k_ofs64,
+                        (rows, BK1),
+                        strides=(H, 1),
+                    ),
+                    l1_a1,
+                )
+                b0 = tla.subview(
+                    l1_b1, (0, 0, 0, 0), (4, BK1 // 16, 16, 32)
+                )
+                b1 = tla.subview(
+                    l1_b1, (4, 0, 0, 0), (4, BK1 // 16, 16, 32)
+                )
+                tla.load_gm_to_l1(
+                    tla.view(
+                        w_row_base + k_ofs64 * two_half + n0.to(tl.int64),
+                        (BK1, 128),
+                        strides=(two_half, 1),
+                    ),
+                    b0,
+                )
+                tla.load_gm_to_l1(
+                    tla.view(
+                        w_row_base
+                        + k_ofs64 * two_half
+                        + half_width
+                        + n0.to(tl.int64),
+                        (BK1, 128),
+                        strides=(two_half, 1),
+                    ),
+                    b1,
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        acts_sf
+                        + row_start * (H64 // 32)
+                        + k_ofs64 // 32,
+                        (rows, BK1 // 32),
+                        strides=(H // 32, 1),
+                    ),
+                    l1_sa1,
+                )
+                sb0 = tla.subview(
+                    l1_sb1, (0, 0, 0, 0), (8, BK1 // 64, 16, 2)
+                )
+                sb1 = tla.subview(
+                    l1_sb1, (8, 0, 0, 0), (8, BK1 // 64, 16, 2)
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        ws_row_base
+                        + n0.to(tl.int64) * k_blocks64
+                        + k_ofs64 // 32,
+                        (128, BK1 // 32),
+                        strides=(k_blocks, 1),
+                    ),
+                    sb0,
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        ws_row_base
+                        + (half_width + n0.to(tl.int64)) * k_blocks64
+                        + k_ofs64 // 32,
+                        (128, BK1 // 32),
+                        strides=(k_blocks, 1),
+                    ),
+                    sb1,
+                )
+                if k_ofs == 0:
+                    tla.cube.mmad_mx(
+                        l1_a1, l1_b1, l1_sa1, l1_sb1, acc,
+                        transpose_b=False, clear_accum=True,
+                    )
+                else:
+                    tla.cube.mmad_mx(
+                        l1_a1, l1_b1, l1_sa1, l1_sb1, acc,
+                        transpose_b=False, clear_accum=False,
+                    )
+            if task > pid:
+                tla.sync.block_wait_flag(
+                    tla.sync.MODE.INTRA, tla.sync.PIPE.S, 16 + 3
+                )
+            sec0 = tla.subview(acc, (0, 0, 0, 0), (16, 8, 16, 16))
+            tla.copy_l0c_to_ub(
+                sec0, ub_gateup0,
+                tla.FixpipeL0C2UBParams(
+                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                    dual_dst_mode=tla.FixpipeDualDstMode.NO_DUAL,
+                    sub_block_idx=tla.FixpipeSubBlock.SUB_BLOCK_1,
+                    pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                ),
+            )
+            sec1 = tla.subview(acc, (0, 8, 0, 0), (16, 8, 16, 16))
+            tla.copy_l0c_to_ub(
+                sec1, ub_gateup1,
+                tla.FixpipeL0C2UBParams(
+                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                    dual_dst_mode=tla.FixpipeDualDstMode.NO_DUAL,
+                    sub_block_idx=tla.FixpipeSubBlock.SUB_BLOCK_1,
+                    pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                ),
+            )
+            tla.sync.block_set_flag(
+                tla.sync.MODE.INTRA, tla.sync.PIPE.F, 16 + 2
+            )
+        for task in tla.range(pid, routed_tasks, GRID):
+            grp = task // n_n_r
+            nb = task - grp * n_n_r
+            row_start = tla.load_scalar(
+                tla.view(scratch + MAX_MBLOCKS + grp, (1,))
+            ).to(tl.int64)
+            rows = tla.load_scalar(
+                tla.view(scratch + 2 * MAX_MBLOCKS + grp, (1,))
+            ).to(tl.int32)
+            expert_idx = tla.load_scalar(
+                tla.view(scratch + grp, (1,))
+            ).to(tl.int64)
+            n0 = nb.to(tl.int32) * 128
+            half_width = I_R64
+            two_half = half_width * 2
+            acts_ptr = recv_x
+            acts_sf = recv_sf
+            w_row_base = w1_data + expert_idx * H64 * two_half
+            ws_row_base = w1_scale + expert_idx * two_half * k_blocks64
+            for k_ofs in tla.range(0, H, BK1):
+                k_ofs64 = k_ofs.to(tl.int64)
+                tla.load_gm_to_l1(
+                    tla.view(
+                        acts_ptr + row_start * H64 + k_ofs64,
+                        (rows, BK1),
+                        strides=(H, 1),
+                    ),
+                    l1_a1,
+                )
+                b0 = tla.subview(
+                    l1_b1, (0, 0, 0, 0), (4, BK1 // 16, 16, 32)
+                )
+                b1 = tla.subview(
+                    l1_b1, (4, 0, 0, 0), (4, BK1 // 16, 16, 32)
+                )
+                tla.load_gm_to_l1(
+                    tla.view(
+                        w_row_base + k_ofs64 * two_half + n0.to(tl.int64),
+                        (BK1, 128),
+                        strides=(two_half, 1),
+                    ),
+                    b0,
+                )
+                tla.load_gm_to_l1(
+                    tla.view(
+                        w_row_base
+                        + k_ofs64 * two_half
+                        + half_width
+                        + n0.to(tl.int64),
+                        (BK1, 128),
+                        strides=(two_half, 1),
+                    ),
+                    b1,
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        acts_sf
+                        + row_start * (H64 // 32)
+                        + k_ofs64 // 32,
+                        (rows, BK1 // 32),
+                        strides=(H // 32, 1),
+                    ),
+                    l1_sa1,
+                )
+                sb0 = tla.subview(
+                    l1_sb1, (0, 0, 0, 0), (8, BK1 // 64, 16, 2)
+                )
+                sb1 = tla.subview(
+                    l1_sb1, (8, 0, 0, 0), (8, BK1 // 64, 16, 2)
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        ws_row_base
+                        + n0.to(tl.int64) * k_blocks64
+                        + k_ofs64 // 32,
+                        (128, BK1 // 32),
+                        strides=(k_blocks, 1),
+                    ),
+                    sb0,
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        ws_row_base
+                        + (half_width + n0.to(tl.int64)) * k_blocks64
+                        + k_ofs64 // 32,
+                        (128, BK1 // 32),
+                        strides=(k_blocks, 1),
+                    ),
+                    sb1,
+                )
+                if k_ofs == 0:
+                    tla.cube.mmad_mx(
+                        l1_a1, l1_b1, l1_sa1, l1_sb1, acc,
+                        transpose_b=False, clear_accum=True,
+                    )
+                else:
+                    tla.cube.mmad_mx(
+                        l1_a1, l1_b1, l1_sa1, l1_sb1, acc,
+                        transpose_b=False, clear_accum=False,
+                    )
+            if (task > pid) | (pid < shared_tasks):
+                tla.sync.block_wait_flag(
+                    tla.sync.MODE.INTRA, tla.sync.PIPE.S, 16 + 3
+                )
+            sec0 = tla.subview(acc, (0, 0, 0, 0), (16, 8, 16, 16))
+            tla.copy_l0c_to_ub(
+                sec0, ub_gateup0,
+                tla.FixpipeL0C2UBParams(
+                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                    dual_dst_mode=tla.FixpipeDualDstMode.NO_DUAL,
+                    sub_block_idx=tla.FixpipeSubBlock.SUB_BLOCK_1,
+                    pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                ),
+            )
+            sec1 = tla.subview(acc, (0, 8, 0, 0), (16, 8, 16, 16))
+            tla.copy_l0c_to_ub(
+                sec1, ub_gateup1,
+                tla.FixpipeL0C2UBParams(
+                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                    dual_dst_mode=tla.FixpipeDualDstMode.NO_DUAL,
+                    sub_block_idx=tla.FixpipeSubBlock.SUB_BLOCK_1,
+                    pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                ),
+            )
+            tla.sync.block_set_flag(
+                tla.sync.MODE.INTRA, tla.sync.PIPE.F, 16 + 2
+            )
+
+    # paired AIV1 epilogue for the same Linear1 task stream
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        if sub == 1:
+            I_R64 = I_R.to(tl.int64)
+            I_S_PAD64 = I_S_PAD.to(tl.int64)
+            total_groups = tla.load_scalar(
+                tla.view(mblock_offsets + L, (1,))
+            ).to(tl.int32)
+            n_m_shared = (B + BM - 1) // BM
+            n_n_shared = I_S_PAD // 128
+            shared_tasks = S * n_m_shared * n_n_shared
+            n_n_r = I_R // 128
+            routed_tasks = total_groups * n_n_r
+            act_fp8_ptr = act_fp8
+            act_sf_ptr = act_sf
+            shared_fp8_ptr = shared_act_fp8
+            shared_sf_ptr = shared_act_sf
+            recv_w_ptr = recv_w
+            for task in tla.range(pid, shared_tasks, GRID):
+                per_s = n_m_shared * n_n_shared
+                s_idx = task // per_s
+                rem = task - s_idx * per_s
+                mg = rem // n_n_shared
+                nb = rem - mg * n_n_shared
+                row_start = mg.to(tl.int64) * BM
+                rows = tl.minimum(B - row_start.to(tl.int32), BM)
+                n0 = nb.to(tl.int32) * 128
+                out_row_base = s_idx.to(tl.int64) * B_CAP.to(tl.int64) + row_start
+                out_stride = I_S_PAD64
+                out_sf_stride = I_S_PAD64 // 32
+                out_fp8 = shared_fp8_ptr
+                out_sf = shared_sf_ptr
+                tla.sync.block_wait_flag(
+                    tla.sync.MODE.INTRA, tla.sync.PIPE.S, 2
+                )
+                if TOPK_WEIGHTS_TYPE == 1:
+                    with tla.scope.simd():
+                        ones_v = tla.simd.vdup(1.0, tl.float32)
+                        tla.simd.vsts(ep_w_ub[0], ones_v, dist="NORM_B32")
+                        tla.simd.vsts(ep_w_ub[64], ones_v, dist="NORM_B32")
+                        tla.simd.membar("VST_VLD")
+                for stage in tl.static_range(2):
+                    stage_rows = tl.minimum(
+                        tl.maximum(rows - stage * 128, 0), 128
+                    )
+                    stage_buf = ug0_flat if stage == 0 else ug1_flat
+                    with tla.scope.simd():
+                        first_group = tla.simd.pset(32, "VL32")
+                        second_group = tla.simd.vcmps(
+                            tla.simd.vci(0), 32, op=tla.simd.CMP.GE
+                        )
+                        exp8 = tla.simd.vdup(8, tl.uint32)
+                        inv255 = tla.simd.vdup(255, tl.uint32)
+                        for r in tla.range(stage_rows):
+                            for c in tl.static_range(2):
+                                col = c * 64
+                                gate_bf = tla.simd.vlds(
+                                    stage_buf[r * 256 + col], dist="UNPK_B16"
+                                )
+                                up_bf = tla.simd.vlds(
+                                    stage_buf[r * 256 + 128 + col], dist="UNPK_B16"
+                                )
+                                gate_f = tla.simd.vcvt(gate_bf, tl.float32)
+                                up_f = tla.simd.vcvt(up_bf, tl.float32)
+                                gate_f = tla.simd.vmins(gate_f, limit)
+                                up_f = tla.simd.vmins(up_f, limit)
+                                up_f = tla.simd.vmaxs(up_f, -limit)
+                                neg = tla.simd.vneg(gate_f)
+                                neg = tla.simd.vmins(neg, 80.0)
+                                neg = tla.simd.vmaxs(neg, -80.0)
+                                denom = tla.simd.vadds(tla.simd.vexp(neg), 1.0)
+                                value = tla.simd.vmul(
+                                    tla.simd.vdiv(gate_f, denom), up_f
+                                )
+                                if TOPK_WEIGHTS_TYPE == 1:
+                                    wv = tla.simd.vlds(ep_w_ub[r], dist="BRC_B32")
+                                    value = tla.simd.vmul(value, wv)
+                                rounded = tla.simd.vcvt(
+                                    value, tl.bfloat16,
+                                    round=tla.simd.ROUND.R, sat=False,
+                                )
+                                value = tla.simd.vcvt(rounded, tl.float32)
+                                mag = tla.simd.vand(
+                                    tla.simd.vbitcast(value, "u32"),
+                                    tla.simd.vdup(0x7FFFFFFF, tl.uint32),
+                                )
+                                peak0 = tla.simd.vdupv(
+                                    tla.simd.vcmax(mag, mask=first_group)
+                                )
+                                peak1 = tla.simd.vdupv(
+                                    tla.simd.vcmax(mag, mask=second_group)
+                                )
+                                exp0 = tla.simd.vshrs(peak0, 23)
+                                exp1 = tla.simd.vshrs(peak1, 23)
+                                sc0 = tla.simd.vsub(
+                                    tla.simd.vmax(exp0, exp8), exp8
+                                )
+                                sc1 = tla.simd.vsub(
+                                    tla.simd.vmax(exp1, exp8), exp8
+                                )
+                                sc0 = tla.simd.vsel(
+                                    tla.simd.vcmps(exp0, 255, op=tla.simd.CMP.EQ),
+                                    inv255, sc0,
+                                )
+                                sc1 = tla.simd.vsel(
+                                    tla.simd.vcmps(exp1, 255, op=tla.simd.CMP.EQ),
+                                    inv255, sc1,
+                                )
+                                tla.simd.vsts(
+                                    ep_scale_flat[r * 32 + (col // 32)],
+                                    tla.simd.vpack(tla.simd.vpack(sc0)),
+                                    dist="ONEPT_B8",
+                                )
+                                tla.simd.vsts(
+                                    ep_scale_flat[r * 32 + (col // 32) + 1],
+                                    tla.simd.vpack(tla.simd.vpack(sc1)),
+                                    dist="ONEPT_B8",
+                                )
+                                expv = tla.simd.vsel(first_group, exp0, exp1)
+                                scv = tla.simd.vsel(first_group, sc0, sc1)
+                                recip = tla.simd.vshls(
+                                    tla.simd.vsub(
+                                        tla.simd.vdup(254, tl.uint32), scv
+                                    ),
+                                    23,
+                                )
+                                recip = tla.simd.vsel(
+                                    tla.simd.vcmps(expv, 0, op=tla.simd.CMP.EQ),
+                                    tla.simd.vdup(0, tl.uint32), recip,
+                                )
+                                nonfinite = tla.simd.vcmps(
+                                    expv, 255, op=tla.simd.CMP.EQ
+                                )
+                                recip = tla.simd.vsel(
+                                    nonfinite,
+                                    tla.simd.vdup(0x7FC00000, tl.uint32),
+                                    recip,
+                                )
+                                scaled = tla.simd.vmul(
+                                    value, tla.simd.vbitcast(recip, "f32")
+                                )
+                                bounded = tla.simd.vmins(
+                                    tla.simd.vmaxs(scaled, -448.0), 448.0
+                                )
+                                fp8v = tla.simd.vcvt(
+                                    bounded, tl.float8e4nv, round=tla.simd.ROUND.R
+                                )
+                                words = tla.simd.vsel(
+                                    nonfinite,
+                                    tla.simd.vdup(0x7F, tl.uint32),
+                                    tla.simd.vbitcast(fp8v, "u32"),
+                                )
+                                tla.simd.vsts(
+                                    epq_flat[r * 128 + col],
+                                    tla.simd.vbitcast(words, "fp8e4nv"),
+                                    dist="PK4_B32",
+                                )
+                        tla.simd.membar("VST_VLD")
+                    if stage_rows > 0:
+                        dst_row0 = out_row_base + stage * 128
+                        tla.store_ub_to_gm(
+                            tla.subview(ep_quant, (0, 0), (stage_rows, 128)),
+                            tla.view(
+                                out_fp8
+                                + dst_row0 * out_stride
+                                + n0.to(tl.int64),
+                                (stage_rows, 128),
+                                strides=(out_stride, 1),
+                            ),
+                        )
+                        for rr in tla.range(stage_rows):
+                            tla.store_ub_to_gm(
+                                tla.subview(ep_scale_flat, (rr * 32,), (4,)),
+                                tla.view(
+                                    out_sf
+                                    + (dst_row0 + rr) * out_sf_stride
+                                    + n0.to(tl.int64) // 32,
+                                    (4,),
+                                ),
+                            )
+                tla.sync.block_set_flag(tla.sync.MODE.INTRA, tla.sync.PIPE.MTE3, 3)
+            for task in tla.range(pid, routed_tasks, GRID):
+                grp = task // n_n_r
+                nb = task - grp * n_n_r
+                row_start = tla.load_scalar(
+                    tla.view(scratch + MAX_MBLOCKS + grp, (1,))
+                ).to(tl.int64)
+                rows = tla.load_scalar(
+                    tla.view(scratch + 2 * MAX_MBLOCKS + grp, (1,))
+                ).to(tl.int32)
+                n0 = nb.to(tl.int32) * 128
+                out_row_base = row_start
+                out_stride = I_R.to(tl.int64)
+                out_sf_stride = (I_R // 32).to(tl.int64)
+                out_fp8 = act_fp8_ptr
+                out_sf = act_sf_ptr
+                tla.sync.block_wait_flag(
+                    tla.sync.MODE.INTRA, tla.sync.PIPE.S, 2
+                )
+                for stage in tl.static_range(2):
+                    stage_rows = tl.minimum(
+                        tl.maximum(rows - stage * 128, 0), 128
+                    )
+                    if TOPK_WEIGHTS_TYPE == 1:
+                        if stage_rows > 0:
+                            w_row = row_start.to(tl.int32) + stage * 128
+                            tla.load_gm_to_ub(
+                                tla.view(recv_w_ptr + w_row, (stage_rows,)),
+                                tla.subview(ep_w_ub, (0,), (stage_rows,)),
+                            )
+                    stage_buf = ug0_flat if stage == 0 else ug1_flat
+                    with tla.scope.simd():
+                        first_group = tla.simd.pset(32, "VL32")
+                        second_group = tla.simd.vcmps(
+                            tla.simd.vci(0), 32, op=tla.simd.CMP.GE
+                        )
+                        exp8 = tla.simd.vdup(8, tl.uint32)
+                        inv255 = tla.simd.vdup(255, tl.uint32)
+                        for r in tla.range(stage_rows):
+                            for c in tl.static_range(2):
+                                col = c * 64
+                                gate_bf = tla.simd.vlds(
+                                    stage_buf[r * 256 + col], dist="UNPK_B16"
+                                )
+                                up_bf = tla.simd.vlds(
+                                    stage_buf[r * 256 + 128 + col], dist="UNPK_B16"
+                                )
+                                gate_f = tla.simd.vcvt(gate_bf, tl.float32)
+                                up_f = tla.simd.vcvt(up_bf, tl.float32)
+                                gate_f = tla.simd.vmins(gate_f, limit)
+                                up_f = tla.simd.vmins(up_f, limit)
+                                up_f = tla.simd.vmaxs(up_f, -limit)
+                                neg = tla.simd.vneg(gate_f)
+                                neg = tla.simd.vmins(neg, 80.0)
+                                neg = tla.simd.vmaxs(neg, -80.0)
+                                denom = tla.simd.vadds(tla.simd.vexp(neg), 1.0)
+                                value = tla.simd.vmul(
+                                    tla.simd.vdiv(gate_f, denom), up_f
+                                )
+                                if TOPK_WEIGHTS_TYPE == 1:
+                                    wv = tla.simd.vlds(ep_w_ub[r], dist="BRC_B32")
+                                    value = tla.simd.vmul(value, wv)
+                                rounded = tla.simd.vcvt(
+                                    value, tl.bfloat16,
+                                    round=tla.simd.ROUND.R, sat=False,
+                                )
+                                value = tla.simd.vcvt(rounded, tl.float32)
+                                mag = tla.simd.vand(
+                                    tla.simd.vbitcast(value, "u32"),
+                                    tla.simd.vdup(0x7FFFFFFF, tl.uint32),
+                                )
+                                peak0 = tla.simd.vdupv(
+                                    tla.simd.vcmax(mag, mask=first_group)
+                                )
+                                peak1 = tla.simd.vdupv(
+                                    tla.simd.vcmax(mag, mask=second_group)
+                                )
+                                exp0 = tla.simd.vshrs(peak0, 23)
+                                exp1 = tla.simd.vshrs(peak1, 23)
+                                sc0 = tla.simd.vsub(
+                                    tla.simd.vmax(exp0, exp8), exp8
+                                )
+                                sc1 = tla.simd.vsub(
+                                    tla.simd.vmax(exp1, exp8), exp8
+                                )
+                                sc0 = tla.simd.vsel(
+                                    tla.simd.vcmps(exp0, 255, op=tla.simd.CMP.EQ),
+                                    inv255, sc0,
+                                )
+                                sc1 = tla.simd.vsel(
+                                    tla.simd.vcmps(exp1, 255, op=tla.simd.CMP.EQ),
+                                    inv255, sc1,
+                                )
+                                tla.simd.vsts(
+                                    ep_scale_flat[r * 32 + (col // 32)],
+                                    tla.simd.vpack(tla.simd.vpack(sc0)),
+                                    dist="ONEPT_B8",
+                                )
+                                tla.simd.vsts(
+                                    ep_scale_flat[r * 32 + (col // 32) + 1],
+                                    tla.simd.vpack(tla.simd.vpack(sc1)),
+                                    dist="ONEPT_B8",
+                                )
+                                expv = tla.simd.vsel(first_group, exp0, exp1)
+                                scv = tla.simd.vsel(first_group, sc0, sc1)
+                                recip = tla.simd.vshls(
+                                    tla.simd.vsub(
+                                        tla.simd.vdup(254, tl.uint32), scv
+                                    ),
+                                    23,
+                                )
+                                recip = tla.simd.vsel(
+                                    tla.simd.vcmps(expv, 0, op=tla.simd.CMP.EQ),
+                                    tla.simd.vdup(0, tl.uint32), recip,
+                                )
+                                nonfinite = tla.simd.vcmps(
+                                    expv, 255, op=tla.simd.CMP.EQ
+                                )
+                                recip = tla.simd.vsel(
+                                    nonfinite,
+                                    tla.simd.vdup(0x7FC00000, tl.uint32),
+                                    recip,
+                                )
+                                scaled = tla.simd.vmul(
+                                    value, tla.simd.vbitcast(recip, "f32")
+                                )
+                                bounded = tla.simd.vmins(
+                                    tla.simd.vmaxs(scaled, -448.0), 448.0
+                                )
+                                fp8v = tla.simd.vcvt(
+                                    bounded, tl.float8e4nv, round=tla.simd.ROUND.R
+                                )
+                                words = tla.simd.vsel(
+                                    nonfinite,
+                                    tla.simd.vdup(0x7F, tl.uint32),
+                                    tla.simd.vbitcast(fp8v, "u32"),
+                                )
+                                tla.simd.vsts(
+                                    epq_flat[r * 128 + col],
+                                    tla.simd.vbitcast(words, "fp8e4nv"),
+                                    dist="PK4_B32",
+                                )
+                        tla.simd.membar("VST_VLD")
+                    if stage_rows > 0:
+                        dst_row0 = out_row_base + stage * 128
+                        tla.store_ub_to_gm(
+                            tla.subview(ep_quant, (0, 0), (stage_rows, 128)),
+                            tla.view(
+                                out_fp8
+                                + dst_row0 * out_stride
+                                + n0.to(tl.int64),
+                                (stage_rows, 128),
+                                strides=(out_stride, 1),
+                            ),
+                        )
+                        for rr in tla.range(stage_rows):
+                            tla.store_ub_to_gm(
+                                tla.subview(ep_scale_flat, (rr * 32,), (4,)),
+                                tla.view(
+                                    out_sf
+                                    + (dst_row0 + rr) * out_sf_stride
+                                    + n0.to(tl.int64) // 32,
+                                    (4,),
+                                ),
+                            )
+                tla.sync.block_set_flag(tla.sync.MODE.INTRA, tla.sync.PIPE.MTE3, 3)
+    tla.sync.sync_all(True)
+
+    # P6b: all peers finished Linear1 so no rank still reads its `returned`
+    # staging input before P8 combine writes overwrite it.
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        dev_epoch6 = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch6 = tl.maximum(host_epoch.to(tl.int32), dev_epoch6 + 1)
+        if (pid == 0) & (sub == 0):
+            for peer in tla.range(P):
+                if peer != RANK:
+                    sh.signal_op(
+                        flags + (P6_BASE + RANK) * STRIDE,
+                        epoch6,
+                        sh.ACLSHMEM_SIGNAL_SET,
+                        peer,
+                    )
+        for peer in tla.range(P):
+            if peer != RANK:
+                sh.signal_wait_until(
+                    flags + (P6_BASE + peer) * STRIDE,
+                    sh.ACLSHMEM_CMP_EQ,
+                    epoch6,
+                )
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P7: AIC Linear2 schedules (shared then routed), BF16 FIX->GM.
+    # ------------------------------------------------------------------
+    with tla.scope.cube():
+        pid = tla.program_id(0)
+        H64 = H.to(tl.int64)
+        I_R64 = I_R.to(tl.int64)
+        I_S_PAD64 = I_S_PAD.to(tl.int64)
+        shared_fp8_ptr = shared_act_fp8
+        shared_sf_ptr = shared_act_sf
+        total_groups = tla.load_scalar(
+            tla.view(mblock_offsets + L, (1,))
+        ).to(tl.int32)
+        n_m_shared = (B + BM - 1) // BM
+        n_n_g2 = (H + BN - 1) // BN
+        shared_l2_tasks = S * n_m_shared * n_n_g2
+        routed_l2_tasks = total_groups * n_n_g2
+        for task in tla.range(pid, shared_l2_tasks, GRID):
+            per_s = n_m_shared * n_n_g2
+            s_idx = task // per_s
+            rem = task - s_idx * per_s
+            mg = rem // n_n_g2
+            nb = rem - mg * n_n_g2
+            row_start = mg.to(tl.int64) * BM
+            rows = tl.minimum(B - row_start.to(tl.int32), BM)
+            col0 = nb.to(tl.int32) * BN
+            k_dim = I_S_PAD64
+            a_stride = I_S_PAD64
+            asf_stride = I_S_PAD64 // 32
+            k_blocks = I_S_PAD // 32
+            a_row_base = (
+                shared_fp8_ptr
+                + s_idx.to(tl.int64) * B_CAP.to(tl.int64) * I_S_PAD64
+                + row_start * I_S_PAD64
+            )
+            asf_row_base = (
+                shared_sf_ptr
+                + s_idx.to(tl.int64) * B_CAP.to(tl.int64) * (I_S_PAD64 // 32)
+                + row_start * (I_S_PAD64 // 32)
+            )
+            w_base = (
+                sw2_data + s_idx.to(tl.int64) * I_S_PAD64 * H64
+            )
+            ws_base = (
+                sw2_scale + s_idx.to(tl.int64) * H64 * k_blocks.to(tl.int64)
+            )
+            out_base = (
+                shared_out
+                + (s_idx.to(tl.int64) * B_CAP.to(tl.int64) + row_start) * H64
+            )
+            out_stride = H64
+            cols = tl.minimum(H - col0, BN)
+            for k_ofs in tla.range(0, k_dim, BK2):
+                k_ofs64 = k_ofs.to(tl.int64)
+                tla.load_gm_to_l1(
+                    tla.view(
+                        a_row_base + k_ofs64,
+                        (rows, BK2),
+                        strides=(a_stride, 1),
+                    ),
+                    l1_a2,
+                )
+                tla.load_gm_to_l1(
+                    tla.view(
+                        w_base + k_ofs64 * H64 + col0.to(tl.int64),
+                        (BK2, cols),
+                        strides=(H, 1),
+                    ),
+                    l1_b2,
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        asf_row_base + k_ofs64 // 32,
+                        (rows, BK2 // 32),
+                        strides=(asf_stride, 1),
+                    ),
+                    l1_sa2,
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        ws_base
+                        + col0.to(tl.int64) * k_blocks.to(tl.int64)
+                        + k_ofs64 // 32,
+                        (cols, BK2 // 32),
+                        strides=(k_blocks, 1),
+                    ),
+                    l1_sb2,
+                )
+                if k_ofs == 0:
+                    tla.cube.mmad_mx(
+                        l1_a2, l1_b2, l1_sa2, l1_sb2, acc,
+                        transpose_b=False, clear_accum=True,
+                    )
+                else:
+                    tla.cube.mmad_mx(
+                        l1_a2, l1_b2, l1_sa2, l1_sb2, acc,
+                        transpose_b=False, clear_accum=False,
+                    )
+            tla.store_l0c_to_gm(
+                acc,
+                tla.view(
+                    out_base + col0.to(tl.int64),
+                    (rows, cols),
+                    strides=(out_stride, 1),
+                ),
+                tla.FixpipeL0C2GMParams(
+                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                    pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                ),
+            )
+        for task in tla.range(pid, routed_l2_tasks, GRID):
+            grp = task // n_n_g2
+            nb = task - grp * n_n_g2
+            row_start = tla.load_scalar(
+                tla.view(scratch + MAX_MBLOCKS + grp, (1,))
+            ).to(tl.int64)
+            rows = tla.load_scalar(
+                tla.view(scratch + 2 * MAX_MBLOCKS + grp, (1,))
+            ).to(tl.int32)
+            expert_idx = tla.load_scalar(
+                tla.view(scratch + grp, (1,))
+            ).to(tl.int64)
+            col0 = nb.to(tl.int32) * BN
+            k_dim = I_R64
+            a_stride = I_R64
+            asf_stride = I_R64 // 32
+            k_blocks = I_R // 32
+            a_row_base = act_fp8 + row_start * I_R64
+            asf_row_base = act_sf + row_start * (I_R64 // 32)
+            w_base = w2_data + expert_idx * I_R64 * H64
+            ws_base = w2_scale + expert_idx * H64 * k_blocks.to(tl.int64)
+            out_base = routed_out + row_start * ROUTED_STRIDE
+            out_stride = tl.full((), ROUTED_STRIDE, tl.int64)
+            cols = tl.minimum(H - col0, BN)
+            for k_ofs in tla.range(0, k_dim, BK2):
+                k_ofs64 = k_ofs.to(tl.int64)
+                tla.load_gm_to_l1(
+                    tla.view(
+                        a_row_base + k_ofs64,
+                        (rows, BK2),
+                        strides=(a_stride, 1),
+                    ),
+                    l1_a2,
+                )
+                tla.load_gm_to_l1(
+                    tla.view(
+                        w_base + k_ofs64 * H64 + col0.to(tl.int64),
+                        (BK2, cols),
+                        strides=(H, 1),
+                    ),
+                    l1_b2,
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        asf_row_base + k_ofs64 // 32,
+                        (rows, BK2 // 32),
+                        strides=(asf_stride, 1),
+                    ),
+                    l1_sa2,
+                )
+                tla.load_gm_to_l1_mx_scale(
+                    tla.view(
+                        ws_base
+                        + col0.to(tl.int64) * k_blocks.to(tl.int64)
+                        + k_ofs64 // 32,
+                        (cols, BK2 // 32),
+                        strides=(k_blocks, 1),
+                    ),
+                    l1_sb2,
+                )
+                if k_ofs == 0:
+                    tla.cube.mmad_mx(
+                        l1_a2, l1_b2, l1_sa2, l1_sb2, acc,
+                        transpose_b=False, clear_accum=True,
+                    )
+                else:
+                    tla.cube.mmad_mx(
+                        l1_a2, l1_b2, l1_sa2, l1_sb2, acc,
+                        transpose_b=False, clear_accum=False,
+                    )
+            tla.store_l0c_to_gm(
+                acc,
+                tla.view(
+                    out_base + col0.to(tl.int64),
+                    (rows, cols),
+                    strides=(out_stride, 1),
+                ),
+                tla.FixpipeL0C2GMParams(
+                    dma_mode=tla.FixpipeDMAMode.NZ2ND,
+                    pre_quant=tla.FixpipePreQuantMode.F322BF16,
+                ),
+            )
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P8: AIV1 direct combine push into source ranks' `returned` buffer
+    #     row = k * B_CAP + token (AscendC get_combine_m_idx layout).
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        if sub == 1:
+            H64 = H.to(tl.int64)
+            B_CAP64 = B_CAP.to(tl.int64)
+            total_rows = tla.load_scalar(
+                tla.view(expert_offsets + L, (1,))
+            ).to(tl.int64)
+            for r in tla.range(pid, total_rows.to(tl.int32), GRID):
+                r64 = r.to(tl.int64)
+                packed = tla.load_scalar(
+                    tla.view(slot_table + r64, (1,))
+                ).to(tl.int32)
+                src = ((packed >> 24) & 0xFF).to(tl.int32)
+                route_slot = (packed & 0xFFFFFF).to(tl.int64)
+                token = route_slot // K
+                k_idx = route_slot - token * K
+                combine_row = k_idx * B_CAP64 + token
+                remote_u8 = dl.symm_at(returned_u8, src)
+                src_row = (
+                    routed_out_u8
+                    + r64 * ROUTED_STRIDE * 2
+                )
+                dst_row = remote_u8 + combine_row * H64 * 2
+                for col in tla.range(0, H, 8192):
+                    n = tl.minimum(8192, H - col)
+                    c64 = col.to(tl.int64)
+                    tla.load_gm_to_ub(
+                        tla.view(src_row + c64 * 2, (n * 2,)),
+                        tla.subview(copy_u8, (0,), (n * 2,)),
+                    )
+                    tla.store_ub_to_gm(
+                        tla.subview(copy_u8, (0,), (n * 2,)),
+                        tla.view(dst_row + c64 * 2, (n * 2,)),
+                        tla.StoreUB2GMParams(
+                            l2_cache_ctrl=tla.StoreL2CachePolicy.NOTALLOC_CLEAN
+                        ),
+                    )
+            for peer in tla.range(P):
+                if peer != RANK:
+                    sh.quiet_lowlevel(
+                        peer, transport=sh.ACLSHMEM_TRANSPORT_UDMA
+                    )
+        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    tla.sync.sync_all(True)
+
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        dev_epoch8 = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch8 = tl.maximum(host_epoch.to(tl.int32), dev_epoch8 + 1)
+        if (pid == 0) & (sub == 0):
+            for peer in tla.range(P):
+                if peer != RANK:
+                    sh.signal_op(
+                        flags + (2 * P + RANK) * STRIDE,
+                        epoch8,
+                        sh.ACLSHMEM_SIGNAL_SET,
+                        peer,
+                    )
+        for peer in tla.range(P):
+            if peer != RANK:
+                sh.signal_wait_until(flags + (2 * P + peer) * STRIDE, sh.ACLSHMEM_CMP_EQ, epoch8)
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P9: Reduce (both AIV sub-blocks), fixed route-slot accumulation order.
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        vpid = pid * 2 + sub
+        dev_epoch9 = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch9 = tl.maximum(host_epoch.to(tl.int32), dev_epoch9 + 1)
+        chain9 = tl.full((), 0, tl.int32)
+        for peer in tla.range(P):
+            if peer != RANK:
+                tok9 = sh.signal_wait_until(
+                    flags + (2 * P + peer) * STRIDE,
+                    sh.ACLSHMEM_CMP_EQ,
+                    epoch9,
+                )
+                chain9 = dl.consume_token(chain9, tok9)
+        ret_bf = dl.consume_token(returned, chain9)
+        shared_out_ptr = dl.consume_token(shared_out, chain9)
+        out_y_ptr = out_y
+        H64 = H.to(tl.int64)
+        B_CAP64 = B_CAP.to(tl.int64)
+        for b in tla.range(vpid, B, GRID_V):
+            b64 = b.to(tl.int64)
+            for c0 in tla.range(0, H, RED_CHUNK):
+                c064 = c0.to(tl.int64)
+                n = tl.minimum(RED_CHUNK, H - c0)
+                nvec = n // 64
+                with tla.scope.simd():
+                    zv = tla.simd.vdup(0.0, tl.float32)
+                    for vi in tla.range(nvec):
+                        tla.simd.vsts(
+                            red_acc_ub[vi * 64],
+                            zv,
+                            dist="NORM_B32",
+                        )
+                    tla.simd.membar("VST_VLD")
+                for k in tla.range(K):
+                    expert = tla.load_scalar(
+                        tla.view(topk_idx + b64 * K + k, (1,))
+                    ).to(tl.int32)
+                    if expert >= 0:
+                        combine_row = k.to(tl.int64) * B_CAP64 + b64
+                        tla.load_gm_to_ub(
+                            tla.view(
+                                ret_bf + combine_row * H64 + c064,
+                                (n,),
+                            ),
+                            tla.subview(
+                                red_row_ub, (0,), (n,)
+                            ),
+                        )
+                        w_scalar = tl.full((), 1.0, tl.float32)
+                        if TOPK_WEIGHTS_TYPE == 0:
+                            w_scalar = tla.load_scalar(
+                                tla.view(
+                                    topk_weights + b64 * K + k, (1,)
+                                )
+                            ).to(tl.float32)
+                        with tla.scope.simd():
+                            for vi in tla.range(nvec):
+                                acc_v = tla.simd.vlds(
+                                    red_acc_ub[vi * 64]
+                                )
+                                row_bf = tla.simd.vlds(
+                                    red_row_ub[vi * 64],
+                                    dist="UNPK_B16",
+                                )
+                                row_f = tla.simd.vcvt(
+                                    row_bf, tl.float32
+                                )
+                                row_f = tla.simd.vmuls(
+                                    row_f, w_scalar
+                                )
+                                acc_v = tla.simd.vadd(
+                                    acc_v, row_f
+                                )
+                                tla.simd.vsts(
+                                    red_acc_ub[vi * 64],
+                                    acc_v,
+                                    dist="NORM_B32",
+                                )
+                            tla.simd.membar("VST_VLD")
+                if SCALE_ROUTED:
+                    with tla.scope.simd():
+                        for vi in tla.range(nvec):
+                            acc_v = tla.simd.vlds(
+                                red_acc_ub[vi * 64]
+                            )
+                            acc_v = tla.simd.vmuls(
+                                acc_v, routed_scale
+                            )
+                            tla.simd.vsts(
+                                red_acc_ub[vi * 64],
+                                acc_v,
+                                dist="NORM_B32",
+                            )
+                        tla.simd.membar("VST_VLD")
+                for s in tla.range(S):
+                    s_row = s.to(tl.int64) * B_CAP64 + b64
+                    tla.load_gm_to_ub(
+                        tla.view(
+                            shared_out_ptr + s_row * H64 + c064,
+                            (n,),
+                        ),
+                        tla.subview(red_row_ub, (0,), (n,)),
+                    )
+                    with tla.scope.simd():
+                        for vi in tla.range(nvec):
+                            acc_v = tla.simd.vlds(
+                                red_acc_ub[vi * 64]
+                            )
+                            row_bf = tla.simd.vlds(
+                                red_row_ub[vi * 64],
+                                dist="UNPK_B16",
+                            )
+                            row_f = tla.simd.vcvt(
+                                row_bf, tl.float32
+                            )
+                            acc_v = tla.simd.vadd(acc_v, row_f)
+                            tla.simd.vsts(
+                                red_acc_ub[vi * 64],
+                                acc_v,
+                                dist="NORM_B32",
+                            )
+                        tla.simd.membar("VST_VLD")
+                with tla.scope.simd():
+                    for vi in tla.range(nvec):
+                        acc_v = tla.simd.vlds(
+                            red_acc_ub[vi * 64]
+                        )
+                        acc_bf = tla.simd.vcvt(
+                            acc_v,
+                            tl.bfloat16,
+                            round=tla.simd.ROUND.R,
+                            sat=False,
+                        )
+                        tla.simd.vsts(
+                            red_out_ub[vi * 64],
+                            acc_bf,
+                            dist="PK_B32",
+                        )
+                    tla.simd.membar("VST_VLD")
+                tla.store_ub_to_gm(
+                    tla.subview(red_out_ub, (0,), (n,)),
+                    tla.view(
+                        out_y_ptr + b64 * H64 + c064, (n,)
+                    ),
+                )
+        sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    tla.sync.sync_all(True)
+
+    # ------------------------------------------------------------------
+    # P10: phase1-finished cross-rank join + persistent epoch commit.
+    # ------------------------------------------------------------------
+    with tla.scope.vector():
+        pid = tla.program_id(0)
+        sub = tla.sub_block_id()
+        dev_epoch10 = tla.load_scalar(
+            tla.view(flags + EPOCH_SLOT * STRIDE, (1,))
+        ).to(tl.int32)
+        epoch10 = tl.maximum(host_epoch.to(tl.int32), dev_epoch10 + 1)
+        if (pid == 0) & (sub == 0):
+            for peer in tla.range(P):
+                if peer != RANK:
+                    sh.signal_op(
+                        flags + (P1_BASE + RANK) * STRIDE,
+                        epoch10,
+                        sh.ACLSHMEM_SIGNAL_SET,
+                        peer,
+                    )
+        for peer in tla.range(P):
+            if peer != RANK:
+                sh.signal_wait_until(flags + (P1_BASE + peer) * STRIDE, sh.ACLSHMEM_CMP_EQ, epoch10)
+        if (pid == 0) & (sub == 0):
+            sh.signal_op(
+                flags + EPOCH_SLOT * STRIDE,
+                epoch10,
+                sh.ACLSHMEM_SIGNAL_SET,
+                RANK,
+            )
+            sh.quiet_lowlevel(transport=sh.ACLSHMEM_TRANSPORT_MTE)
+    tla.sync.sync_all(True)
 
 
 class FusedMegaMoEPlan:
@@ -3851,32 +2126,23 @@ class FusedMegaMoEPlan:
         self.gmm2_out = self.routed_out
         self.act_fp8 = empty((max_rows, inter), torch.float8_e4m3fn)
         self.act_sf = empty((max_rows, inter // 32), torch.uint8)
-        inter_s_pad = ((inter_s + 63) // 64) * 64
-        self._tile_bn = 128
+        inter_s_pad = ((inter_s + 127) // 128) * 128
+        self._inter_s_pad = inter_s_pad
+        self._tile_bn = 256
         self.use_parallel_scatter = bool(int(cfg.B_cap) * int(cfg.K) > 256)
-        # Larger BK reduces per-call dot_scaled scalar overhead but must divide
-        # the actual K axis of each GEMM.  GMM1 K=H, GMM2 K=I, shared GMM2 K=pad(I_s).
-        large = hidden * inter >= 1048576
-        if large and hidden % 512 == 0:
-            self._tile_bk_g1 = 512
-        elif hidden % 256 == 0 and hidden * inter >= 1048576:
-            self._tile_bk_g1 = 256
-        elif hidden % 128 == 0:
-            self._tile_bk_g1 = 128
-        else:
-            self._tile_bk_g1 = 64
-        if large and inter % 256 == 0:
-            self._tile_bk_g2 = 256
-        elif inter % 128 == 0:
-            self._tile_bk_g2 = 128
-        else:
-            self._tile_bk_g2 = 64
-        if large and inter_s_pad % 256 == 0:
-            self._tile_bk_s2 = 256
-        elif inter_s_pad % 128 == 0:
-            self._tile_bk_s2 = 128
-        else:
-            self._tile_bk_s2 = 64
+
+        def _pick_bk(k_dim: int) -> int:
+            for candidate in (256, 128, 64):
+                if k_dim % candidate == 0:
+                    return candidate
+            return 64
+
+        # GMM1 K=H; the unified Linear2 phase uses a common BK dividing both
+        # routed I and padded shared I_s.
+        self._tile_bk_g1 = _pick_bk(hidden)
+        g2_gcd = math.gcd(inter, inter_s_pad) if int(cfg.S) > 0 else inter
+        self._tile_bk_g2 = _pick_bk(g2_gcd)
+        self._tile_bk_s2 = self._tile_bk_g2
         self._tile_bk = self._tile_bk_g2
         if int(cfg.S) > 0:
             self.shared_gate_up = empty((s_cap, int(cfg.B_cap), 2 * inter_s), torch.bfloat16)
@@ -3900,15 +2166,42 @@ class FusedMegaMoEPlan:
         self._dummy_u8 = empty((1,), torch.uint8)
         self._dummy_i64 = empty((1,), torch.int64)
         if int(cfg.S) > 0:
-            self._sw1_data = weights.shared_w1_data
-            self._sw1_scale = weights.shared_w1_scale
+            if inter_s_pad == inter_s:
+                self._sw1_data = weights.shared_w1_data
+                self._sw1_scale = weights.shared_w1_scale
+            else:
+                # Pad the shared gate/up weight halves independently to the
+                # N128 tile multiple (zero-filled tails + neutral scales).
+                pad_w1 = torch.zeros(
+                    (int(cfg.S), hidden, 2 * inter_s_pad),
+                    dtype=torch.float8_e4m3fn,
+                    device=device,
+                )
+                pad_w1[:, :, :inter_s].copy_(
+                    weights.shared_w1_data[:, :, :inter_s]
+                )
+                pad_w1[:, :, inter_s_pad:inter_s_pad + inter_s].copy_(
+                    weights.shared_w1_data[:, :, inter_s:2 * inter_s]
+                )
+                pad_w1_scale = torch.zeros(
+                    (int(cfg.S), 2 * inter_s_pad, hidden // 32),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                pad_w1_scale[:, :inter_s, :].copy_(
+                    weights.shared_w1_scale[:, :inter_s, :]
+                )
+                pad_w1_scale[
+                    :, inter_s_pad:inter_s_pad + inter_s, :
+                ].copy_(weights.shared_w1_scale[:, inter_s:2 * inter_s, :])
+                self._sw1_data = pad_w1
+                self._sw1_scale = pad_w1_scale
             if inter_s_pad == inter_s:
                 self._sw2_data = weights.shared_w2_data
                 self._sw2_scale = weights.shared_w2_scale
             else:
-                # dot_scaled cannot lower a masked K-tail on this compiler;
-                # pad the shared GMM2 K axis to a multiple of 64 once here
-                # (prepared-weight setup, outside the forward launch).
+                # Pad the shared GMM2 K axis to the N128 tile multiple once
+                # here (prepared-weight setup, outside the forward launch).
                 pad_w2 = torch.zeros(
                     (int(cfg.S), inter_s_pad, hidden),
                     dtype=torch.float8_e4m3fn,
@@ -3928,6 +2221,8 @@ class FusedMegaMoEPlan:
             self._sw1_scale = self._dummy_u8
             self._sw2_data = self._dummy_fp8
             self._sw2_scale = self._dummy_u8
+        self.slot_table = empty((max_rows,), torch.int32)
+        self._total_flag_slots = int(buffer.flags.numel()) // 16
 
         # Use the actual target Cube core count; the kernel grid covers all cores.
         try:
@@ -4140,6 +2435,22 @@ class FusedMegaMoEPlan:
             timing = False
         epoch = buffer.next_epoch()
         grid = (self._grid,)
+        # Symmetric input staging aliases (zero-copy views of `returned`):
+        # [x_fp8 (B*H bytes)] [x_sf] [topk_idx int32] [topk_weights fp32].
+        hidden_i = int(hidden)
+        topk_i = int(cfg.K)
+        ret_u8 = buffer.returned.view(torch.uint8).flatten()
+        off_sf = ((batch * hidden_i + 31) // 32) * 32
+        off_idx = ((off_sf + batch * (hidden_i // 32) + 127) // 128) * 128
+        off_w = ((off_idx + batch * topk_i * 4 + 127) // 128) * 128
+        x_stage_len = max(batch * hidden_i, 1)
+        sf_stage_len = max(batch * (hidden_i // 32), 1)
+        idx_stage_bytes = max(batch * topk_i * 4, 4)
+        w_stage_bytes = max(batch * topk_i * 4, 4)
+        staging_fp8 = ret_u8[:x_stage_len].view(torch.float8_e4m3fn)
+        staging_sf = ret_u8[off_sf:off_sf + sf_stage_len]
+        staging_idx = ret_u8[off_idx:off_idx + idx_stage_bytes].view(torch.int32)
+        staging_w = ret_u8[off_w:off_w + w_stage_bytes].view(torch.float32)
         _fused_megamoe_kernel[grid](
             x,
             x_sf_use,
@@ -4188,17 +2499,29 @@ class FusedMegaMoEPlan:
             self.mblock_offsets,
             self._scratch,
             self.hist_partial,
+            self.slot_table,
             ts_ptr,
+            staging_fp8,
+            ret_u8[:x_stage_len],
+            staging_sf,
+            staging_idx,
+            staging_w,
+            buffer.recv_x.view(torch.uint8).flatten(),
+            ret_u8,
+            self.routed_out.view(torch.uint8).flatten(),
             batch,
             hidden,
             int(cfg.I),
             int(cfg.shared_intermediate),
+            int(self._inter_s_pad),
+            int(cfg.B_cap),
             int(cfg.S),
             epoch,
             limit,
             routed_scale,
             add_stats,
-            int(cfg.topk_weights_type),
+            int(self._total_flag_slots),
+            TOPK_WEIGHTS_TYPE=int(cfg.topk_weights_type),
             SCALE_ROUTED=bool(routed_scale != 1.0),
             RANK=int(buffer.rank),
             P=int(cfg.P),
@@ -4206,41 +2529,13 @@ class FusedMegaMoEPlan:
             K=int(cfg.K),
             BF16_INPUT=bool(bf16_input),
             GRID=int(self._grid),
-            TILE_BN=int(self._tile_bn),
-            TILE_BK_G1=int(self._tile_bk_g1),
-            TILE_BK_G2=int(self._tile_bk_g2),
-            TILE_BK_S2=int(self._tile_bk_s2),
-            BLOCK_SLOTS=int(self._block_slots),
-            FLAG_META=int(self._flag_meta),
-            FLAG_DISPATCH=int(self._flag_dispatch),
-            FLAG_COMBINE=int(self._flag_combine),
-            PARALLEL_SCATTER=self.use_parallel_scatter,
-            MAX_MBLOCKS=int(buffer.max_mblocks),
-            MAX_SHARED_MBLOCKS=int(buffer.max_shared_mblocks),
+            BM=256,
+            BN=256,
+            BK1=int(self._tile_bk_g1),
+            BK2=int(self._tile_bk_g2),
             ROUTED_STRIDE=int(self._routed_out_cols),
-            PARALLEL_HISTOGRAM=self.use_parallel_histogram,
-            PACK_H_TILES=int((hidden + 1023) // 1024),
-            RELAY_SLOTS=int(PIPE_RELAY_SLOTS),
-            TS_SLOTS=int(TRITON_TIMING_ROW_STRIDE),
+            MAX_MBLOCKS=int(buffer.max_mblocks),
             TIMING=timing,
-            SCATTER_INCLUDE_AIV0=bool(self._worker_layout.scatter_include_aiv0),
-            SCATTER_INCLUDE_AIV1=bool(self._worker_layout.scatter_include_aiv1),
-            SCATTER_AIV0_START=int(self._worker_layout.scatter_aiv0_block_start),
-            SCATTER_AIV1_START=int(self._worker_layout.scatter_aiv1_block_start),
-            SCATTER_WORKERS=int(self._worker_layout.scatter_workers),
-            PACK_INCLUDE_AIV0=bool(self._worker_layout.pack_include_aiv0),
-            PACK_INCLUDE_AIV1=bool(self._worker_layout.pack_include_aiv1),
-            PACK_AIV0_START=int(self._worker_layout.pack_aiv0_block_start),
-            PACK_AIV1_START=int(self._worker_layout.pack_aiv1_block_start),
-            PACK_WORKERS=int(self._worker_layout.pack_workers),
-            ROUTE_TABLE_WORKERS=int(self._worker_layout.route_table_workers),
-            SELF_COPY_WORKERS=int(self._worker_layout.self_copy_workers),
-            FINALIZE_SKIP_REMOTE_OWNERS=bool(
-                self._worker_layout.finalize_skip_remote_owners
-            ),
-            enable_mixed_cv=True,
-            compile_mode="simd",
-            disable_auto_inject_block_sync=True,
         )
         return out
 
